@@ -349,3 +349,35 @@ def test_direct_url_used_only_for_schema(tmp_path):
     assert out["direct"].endswith("neon.db?timeout=30") and out["app"].endswith("neon.db")
     assert out["ddl"] == [out["direct"]]          # every CREATE TABLE went over the direct URL
     assert out["writes"] == [out["app"]]          # application writes (the local user row) use the pooled URL
+
+
+def test_health_logs_database_error_without_secrets():
+    """A broken connection string: the public response names only the error class, the private
+    log says why, and the password appears in neither."""
+    out = run_app("""
+        import json, logging
+        from fastapi.testclient import TestClient
+        records = []
+        class _H(logging.Handler):
+            def emit(self, rec): records.append(rec.getMessage())
+        logging.getLogger("distill").addHandler(_H())
+        from app.main import app
+        with TestClient(app) as c:
+            r = c.get("/api/health")
+        print("RESULT=" + json.dumps({"status": r.status_code, "body": r.text, "logs": records}))
+    """, {"VERCEL": "1", "DATABASE_URL": "postgresql://neondb_owner:s3cretPW@127.0.0.1:1/neondb?connect_timeout=5"})
+    assert out["status"] == 503
+    body = json.loads(out["body"])
+    assert body["database"] == "postgresql" and body["database_ok"] is False
+    assert body["database_error"] == "OperationalError"
+    line = next(m for m in out["logs"] if m.startswith("health: database check failed"))
+    reason = line.split("OperationalError:", 1)[1].strip()
+    assert reason                                   # the driver's reason (refused, timeout, auth...) reaches the log
+    assert "s3cretPW" not in out["body"] and "s3cretPW" not in json.dumps(out["logs"])
+
+
+def test_redact_secrets():
+    from app.main import _redact_secrets
+    assert _redact_secrets("postgresql://u:pw@h/db and password=abc") == "postgresql://u:***@h/db and password=***"
+    assert _redact_secrets('connection to server at "h" (1.2.3.4), port 5432 failed') == \
+        'connection to server at "h" (1.2.3.4), port 5432 failed'

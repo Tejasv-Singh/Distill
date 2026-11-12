@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -266,6 +267,12 @@ def _deployment_info() -> dict:
             "problems": settings.deployment_problems(), "warnings": settings.deployment_warnings()}
 
 
+def _redact_secrets(text: str) -> str:
+    """Hide passwords in connection strings (scheme://user:PASSWORD@host) and key=value pairs."""
+    text = re.sub(r"(://[^:/@\s]*:)[^@\s]*@", r"\1***@", text)
+    return re.sub(r"(?i)\b(password|passwd|pwd)\s*=\s*\S+", r"\1=***", text)
+
+
 @app.get("/api/health")
 def health() -> JSONResponse:
     info = _deployment_info()
@@ -276,7 +283,12 @@ def health() -> JSONResponse:
             with session() as s:
                 s.query(Project.id).limit(1).all()
         except Exception as e:  # noqa: BLE001
+            # The public response names only the error class; the server log (private: Vercel
+            # Logs, the terminal) gets the driver's message so a bad connection string is
+            # diagnosable. Credentials are redacted in case the message echoes the URL.
             db_ok, db_error = False, type(e).__name__
+            log.warning("health: database check failed: %s: %s", db_error,
+                        _redact_secrets(str(getattr(e, "orig", None) or e).strip().splitlines()[0][:500]))
     ok = db_ok and not info["problems"]
     return JSONResponse({"ok": ok, "time": _iso(datetime.now(timezone.utc)), "database_ok": db_ok,
                          "database_error": db_error, **info}, status_code=200 if ok else 503)
