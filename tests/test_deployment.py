@@ -261,6 +261,53 @@ def test_database_url_normalisation():
     assert n("sqlite:////tmp/x.db") == "sqlite:////tmp/x.db"
 
 
+def test_database_url_survives_copy_paste_damage():
+    """Values pasted into the Vercel dashboard: a .env line's quotes or NAME= prefix, the Neon
+    console's psql '...' form, a line break wrapped into the host. All seen in production."""
+    from app.config import database_url_problem, normalize_database_url as n
+    good = "postgresql+psycopg://u:pw@ep-x-pooler.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require"
+    raw = good.replace("postgresql+psycopg", "postgresql")
+    for pasted in ('"' + raw + '"', "'" + raw + "'", " " + raw + "\n", "DATABASE_URL=" + raw,
+                   'DATABASE_URL="' + raw + '"', "psql '" + raw + "'", raw.replace("aws.neon", "aws.n\neon"),
+                   raw.replace("neondb?", "neon\r\n db?")):
+        assert n(pasted) == good, repr(pasted)
+        assert database_url_problem("DATABASE_URL", n(pasted)) is None
+    # SQLite paths may legitimately contain spaces
+    assert n('"sqlite:///C:/Users/A B/app.db"') == "sqlite:///C:/Users/A B/app.db"
+
+
+def test_database_url_problem_never_echoes_the_secret():
+    from app.config import database_url_problem, normalize_database_url as n
+    for bad in ("neondb_owner:s3cretPW@host/db", "https://u:s3cretPW@example.com/db", "postgresql://u:s3cretPW@/db",
+                "not a url s3cretPW"):
+        msg = database_url_problem("DATABASE_URL", n(bad))
+        assert msg and msg.startswith("DATABASE_URL ") and "s3cretPW" not in msg, (bad, msg)
+
+
+def test_vercel_invalid_database_url_is_reported_not_a_crash(tmp_path):
+    """Previously an unparseable DATABASE_URL raised ArgumentError at import: every request
+    became Vercel's opaque 500 FUNCTION_INVOCATION_FAILED."""
+    out = run_app('''
+        import json
+        from fastapi.testclient import TestClient
+        from app.main import app
+        with TestClient(app) as c:
+            h = c.get("/api/health"); p = c.get("/api/projects"); ui = c.get("/")
+        print("RESULT=" + json.dumps({"health": [h.status_code, h.text], "projects": [p.status_code, p.text],
+                                      "ui": ui.status_code}))
+    ''', {"VERCEL": "1", "RUNTIME_DIR": str(tmp_path), "DATABASE_URL": "neondb_owner:s3cretPW@ep-x.neon.tech/neondb",
+          "DATABASE_URL_UNPOOLED": "https://neondb_owner:s3cretPW@ep-x.neon.tech/neondb"})
+    code, body = out["health"]
+    health = json.loads(body)
+    assert code == 503 and not health["ok"]
+    assert any(p.startswith("DATABASE_URL is not a valid") for p in health["problems"])
+    assert any(p.startswith("DATABASE_URL_UNPOOLED must be a PostgreSQL URL") for p in health["problems"])
+    assert out["projects"][0] == 503 and json.loads(out["projects"][1])["kind"] == "deployment"
+    assert out["ui"] == 200
+    assert "s3cretPW" not in body and "s3cretPW" not in out["projects"][1]
+    assert not list(tmp_path.iterdir())
+
+
 # ----------------------------------------------------------------- storage
 def test_local_storage_keys_and_legacy_paths(tmp_path):
     from app.storage import LocalStorage, StorageError

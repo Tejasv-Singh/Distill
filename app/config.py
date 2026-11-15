@@ -71,10 +71,26 @@ SERVERLESS = ON_VERCEL or _bool("SERVERLESS", False)
 RUNTIME_DIR = Path(os.getenv("RUNTIME_DIR") or ("/tmp/distill" if SERVERLESS else str(BASE_DIR / "data")))
 
 
+_PG_SCHEMES = ("postgres://", "postgresql://", "postgresql+psycopg://")
+
+
 def normalize_database_url(url: str) -> str:
     """Hosted Postgres providers (Neon, Supabase, Vercel Marketplace, Render, ...) hand out
-    postgres:// or postgresql:// URLs. SQLAlchemy needs the driver named: we ship psycopg 3."""
+    postgres:// or postgresql:// URLs. SQLAlchemy needs the driver named: we ship psycopg 3.
+
+    Also undoes the usual copy-paste damage when the value is pasted into a dashboard: the
+    quotes and NAME= prefix of a .env line, the psql '...' form of the Neon console, and line
+    breaks or spaces (never valid in a Postgres URL; SQLite paths keep theirs)."""
     url = url.strip()
+    if url.startswith("psql "):
+        url = url[len("psql "):].strip()
+    m = re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", url, re.S)   # a URL has ':' before any '='
+    if m:
+        url = m.group(1).strip()
+    while len(url) >= 2 and url[0] == url[-1] and url[0] in "\"'":
+        url = url[1:-1].strip()
+    if url.lower().startswith(_PG_SCHEMES):
+        url = re.sub(r"\s+", "", url)
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://"):]
     if url.startswith("postgresql://"):
@@ -82,30 +98,55 @@ def normalize_database_url(url: str) -> str:
     return url
 
 
-def _database_url() -> tuple[str, bool]:
-    """(url, explicitly_configured). Vercel's Postgres integrations set POSTGRES_URL or
-    DATABASE_URL; DATABASE_URL wins when both exist."""
+def database_url_problem(name: str, url: str) -> str | None:
+    """Why `url` (already normalised) can't be used, or None. Never echoes the value: it
+    contains the password."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    shape = "It should look like postgresql://user:password@host/dbname, on one line, without quotes."
+    try:
+        u = make_url(url)
+    except (ArgumentError, ValueError):
+        return f"{name} is not a valid connection URL. {shape}"
+    if u.drivername == "sqlite":
+        return None
+    if u.drivername != "postgresql+psycopg":
+        return f"{name} must be a PostgreSQL URL (postgresql://...), not a '{u.drivername}' URL. {shape}"
+    if not u.host:
+        return f"{name} has no host name. {shape}"
+    return None
+
+
+def _database_url() -> tuple[str, bool, str | None]:
+    """(url, explicitly_configured, problem). Vercel's Postgres integrations set POSTGRES_URL
+    or DATABASE_URL; DATABASE_URL wins when both exist."""
     for name in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
         v = os.getenv(name, "").strip()
         if v:
-            return normalize_database_url(v), True
-    return f"sqlite:///{RUNTIME_DIR / 'app.db'}", False
+            url = normalize_database_url(v)
+            return url, True, database_url_problem(name, url)
+    return f"sqlite:///{RUNTIME_DIR / 'app.db'}", False, None
 
 
-_DB_URL, _DB_EXPLICIT = _database_url()
+_DB_URL, _DB_EXPLICIT, _DB_PROBLEM = _database_url()
 
 
-def _direct_database_url() -> str | None:
-    """The non-pooled connection string, used only for schema changes (CREATE TABLE ...).
-    Neon writes it as DATABASE_URL_UNPOOLED; Vercel's Postgres integrations as
-    POSTGRES_URL_NON_POOLING. DDL through a transaction-mode pooler (PgBouncer) is unreliable."""
+def _direct_database_url() -> tuple[str | None, str | None]:
+    """(url, problem) for the non-pooled connection string, used only for schema changes
+    (CREATE TABLE ...). Neon writes it as DATABASE_URL_UNPOOLED; Vercel's Postgres integrations
+    as POSTGRES_URL_NON_POOLING. DDL through a transaction-mode pooler (PgBouncer) is unreliable."""
     if not _DB_EXPLICIT:
-        return None
+        return None, None
     for name in ("DATABASE_URL_UNPOOLED", "POSTGRES_URL_NON_POOLING"):
         v = os.getenv(name, "").strip()
         if v:
-            return normalize_database_url(v)
-    return None
+            url = normalize_database_url(v)
+            return url, database_url_problem(name, url)
+    return None, None
+
+
+_DIRECT_URL, _DIRECT_PROBLEM = _direct_database_url()
 
 
 @dataclass
@@ -117,8 +158,11 @@ class Settings:
 
     # storage
     database_url: str = _DB_URL                       # pooled: all application traffic
-    database_url_direct: str | None = _direct_database_url()   # direct: schema creation only
+    database_url_direct: str | None = _DIRECT_URL     # direct: schema creation only
     database_explicit: bool = _DB_EXPLICIT
+    # unusable connection strings (reported as deployment problems instead of crashing at import)
+    database_url_problems: list[str] = field(
+        default_factory=lambda: [p for p in (_DB_PROBLEM, _DIRECT_PROBLEM) if p])
     # "local": files on disk under storage_dir (development, Docker with a volume)
     # "database": files stored in the database (persistent on serverless, no extra service)
     storage_backend: str = (os.getenv("STORAGE_BACKEND") or ("database" if SERVERLESS else "local")).lower()
@@ -196,7 +240,7 @@ class Settings:
 
     def deployment_problems(self) -> list[str]:
         """Configuration errors that make the deployment unusable. Empty means ready."""
-        problems = []
+        problems = list(self.database_url_problems)
         if not self.database_persistent and not self.allow_ephemeral_storage:
             problems.append(
                 "No persistent database is configured. On Vercel the filesystem is read-only and /tmp is "

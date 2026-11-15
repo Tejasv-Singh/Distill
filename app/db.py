@@ -133,6 +133,11 @@ class StoredFile(Base):
 
 def _make_engine():  # noqa: ANN202
     url = settings.database_url
+    if settings.database_url_problems:
+        # An unparseable DATABASE_URL would raise here, at import, and the platform would only
+        # show a crashed function. Use an unused placeholder instead: deployment_problems() names
+        # the bad variable, and the readiness guard answers every API call with that 503.
+        return create_engine("sqlite://")
     if url.startswith("sqlite"):
         eng = create_engine(url, connect_args={"check_same_thread": False}, pool_pre_ping=True)
 
