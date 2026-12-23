@@ -16,7 +16,9 @@ table{table} (index into tables) | code{text} | quote{text} | image{src,alt}
 """
 from __future__ import annotations
 
+import itertools
 import json
+import logging
 import re
 import warnings
 from datetime import datetime, timezone
@@ -27,7 +29,7 @@ from bs4.element import PreformattedString
 
 from ..security import clean_text, clean_value, count_words, join_url
 from .classifier import classify
-from .records import detect_records
+from .records import detect_records, image_src, image_url
 
 try:
     import trafilatura
@@ -35,10 +37,13 @@ except ImportError:  # pragma: no cover
     trafilatura = None
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)   # XHTML pages are fine as HTML
+log = logging.getLogger("distill")
 
 # Elements that are never content
 _ALWAYS_DROP = ("script, style, noscript, template, iframe, svg, canvas, button, input, select, textarea, dialog, "
-                ".katex-html, .MathJax_Preview, .mwe-math-fallback-image-inline, .mwe-math-fallback-image-display")
+                ".katex-html, .MathJax_Preview, .mwe-math-fallback-image-inline, .mwe-math-fallback-image-display, "
+                # Wikipedia's "[edit]" links and notices to editors; the "¶" link beside headings in documentation
+                ".mw-editsection, .ambox, a.headerlink, a.hash-link")
 _LAYOUT_DROP = "nav, footer, aside, [role=navigation], [role=banner], [role=contentinfo], [aria-hidden=true], [hidden]"
 # class/id tokens that mark ads, cookie banners, popups and other clutter
 _CLUTTER = re.compile(
@@ -96,20 +101,36 @@ def remove_clutter(soup: BeautifulSoup) -> int:
         else:                                  # search box, sign-up
             form.decompose()
             removed += 1
-    for el in list(soup.find_all(True)):
-        if _gone(el):
-            continue
-        if el.name in ("html", "body", "main", "article"):
-            continue
-        try:
-            tokens = _attr_tokens(el)
-        except AttributeError:
-            continue
-        words = {m.group(2).lower() for m in _CLUTTER.finditer(tokens.replace(" ", "  "))} if tokens.strip() else set()
-        if words and not _holds_the_content(el, words, total):
+    marked = [(el, words) for el in soup.find_all(True) if el.name not in ("html", "body", "main", "article") and (words := _clutter_words(el))]
+    own_words = _words_for_cards(marked, total)
+    for el, words in marked:
+        if not _gone(el) and (words := words - own_words) and not _holds_the_content(el, words, total):
             el.decompose()
             removed += 1
     return removed
+
+
+def _clutter_words(el: Tag) -> set[str]:
+    tokens = _attr_tokens(el)
+    return {m.group(2).lower() for m in _CLUTTER.finditer(tokens.replace(" ", "  "))} if tokens.strip() else set()
+
+
+def _words_for_cards(marked: list[tuple[Tag, set[str]]], total: int) -> set[str]:
+    """On a news site's front page every story may be a "promo", with its headline in an "overlay".
+    Returns the words that mark many different links which together are a good part of the page."""
+    found = set()
+    for word in {"promo", "overlay"} & {w for _, words in marked for w in words}:
+        els = [el for el, words in marked if word in words and el.find("a", href=True) is not None]
+        inner = {id(p) for el in els for p in el.parents}
+        els = [el for el in els if id(el) not in inner]            # not the ones around others
+        texts = {t for el in els if (t := _plain_text(el))}
+        if len(texts) >= 5 and sum(map(len, texts)) >= 0.2 * total:
+            found.add(word)
+    return found
+
+
+def _plain_text(el: Tag) -> str:
+    return " ".join(" ".join(t for t in el.find_all(string=True) if not isinstance(t, PreformattedString)).split())
 
 
 # ------------------------------------------------------------------- metadata
@@ -465,6 +486,28 @@ def _set_code_aside(soup: BeautifulSoup) -> list[str]:
     return codes
 
 
+_NUMBERED = re.compile(r"//image\.invalid/(\d{1,7})\.jpg$")
+
+
+def _number_images(soup: BeautifulSoup) -> list[tuple[Tag, str]]:
+    """Trafilatura drops pictures whose address doesn't end in .jpg, .png etc., takes the blurry
+    placeholder of lazy ones, and keeps the 1x1 ones that only count visitors. So the last go, and the
+    others get numbered addresses. Returns [(element, real address)]."""
+    found = []
+    for img in soup.find_all("img"):
+        if any(re.fullmatch(r"\s*[0-2](px)?\s*", str(img.get(side, ""))) for side in ("width", "height")):
+            if not img.get("srcset") and not any(a.startswith("data-") and "src" in a for a in img.attrs):
+                img.decompose()
+                continue
+            del img["width"], img["height"]                 # still to be loaded: 0x0, or a ratio such as 3x2
+        if src := image_src(img):
+            for attr in ("srcset", "sizes", *(a for a in img.attrs if a.startswith("data-"))):
+                del img[attr]
+            img["src"] = f"https://image.invalid/{len(found)}.jpg"
+            found.append((img, src))
+    return found
+
+
 def _restore_code(blocks: list[dict], codes: list[str]) -> list[dict]:
     out: list[dict] = []
     for b in blocks:
@@ -485,21 +528,31 @@ def _restore_code(blocks: list[dict], codes: list[str]) -> list[dict]:
 
 
 # ------------------------------------------------------------------- blocks
-_LAZY_ATTRS = ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-hi-res-src")
+def _br_lines(nodes: list) -> list[list]:
+    """The lines that <br> makes of consecutive inline elements."""
+    lines: list[list] = [[]]
+
+    def walk(nodes) -> None:  # noqa: ANN001
+        for n in nodes:
+            if isinstance(n, Tag) and n.name == "br":
+                lines.append([])
+            elif isinstance(n, Tag) and n.name != "a" and n.find("br"):
+                walk(n.children)                                # <font>..<br>..</font>
+            else:
+                lines[-1].append(n)
+    walk(nodes)
+    return lines
 
 
-def _image_src(img: Tag) -> str:
-    """The real address of an image, also when a script would only load it on scroll."""
-    src = img.get("src") or ""
-    if not src or src.startswith("data:") or re.search(r"(placeholder|spacer|blank|loading|lazy)[\w-]*\.(gif|png|svg)", src, re.I):
-        lazy = next((img[a] for a in _LAZY_ATTRS if img.get(a)), None)
-        srcset = img.get("srcset") or img.get("data-srcset")
-        if not srcset and img.parent and img.parent.name == "picture":
-            source = img.parent.find("source", srcset=True)
-            srcset = source["srcset"] if source else None
-        if lazy or srcset:
-            src = lazy or srcset.split(",")[-1].split()[0]
-    return "" if src.startswith("data:") else src
+def _is_link_line(nodes: list) -> bool:
+    """Nothing but one link, perhaps behind a bullet or number."""
+    tags = [n for n in nodes if isinstance(n, Tag)]
+    links = [a for t in tags for a in ([t] if t.name == "a" else t.find_all("a")) if a.get("href")]
+    if len(links) != 1 or not _plain(links[0]):
+        return False
+    text = _squash("".join(str(n) if not isinstance(n, Tag) else n.get_text() for n in nodes if not isinstance(n, PreformattedString)))
+    rest = text.replace(_squash(links[0].get_text()), "", 1).strip()
+    return len(rest) <= 8 and not any(c.isalpha() for c in rest)
 
 
 def html_to_blocks(container: Tag, base: str) -> tuple[list[dict], list[dict], list[dict]]:
@@ -510,8 +563,8 @@ def html_to_blocks(container: Tag, base: str) -> tuple[list[dict], list[dict], l
     seen_img: set[str] = set()
 
     def add_image(img: Tag) -> None:
-        src = join_url(base, _image_src(img)) if _image_src(img) else None
-        if not src or not src.startswith(("http://", "https://")):
+        src = image_url(base, img)
+        if not src:
             return
         try:
             w, h = int(img.get("width", 99)), int(img.get("height", 99))
@@ -524,12 +577,27 @@ def html_to_blocks(container: Tag, base: str) -> tuple[list[dict], list[dict], l
         images.append(item)
         blocks.append({"type": "image", **item})
 
-    def add_run(run: list) -> None:
-        """Consecutive text and inline elements -> one paragraph, plus the images among them."""
-        text = _squash(_inline(run, base, False))
+    def add_text(nodes: list) -> None:
+        text = _squash(_inline(nodes, base, False))
         if len(text) > 1 or text.isalnum():
             blocks.append({"type": "paragraph", "text": clean_text(text),
-                           "md": clean_text(md_line_start(_squash(_inline(run, base, True))))})
+                           "md": clean_text(md_line_start(_squash(_inline(nodes, base, True))))})
+
+    def add_run(run: list) -> None:
+        """Consecutive text and inline elements -> one paragraph, plus the images among them.
+        Links on lines of their own (<a>..</a><br><a>..</a><br>) are a list without <ul>."""
+        lines = [(ln, _is_link_line(ln)) for ln in _br_lines(run) if _squash(_inline(ln, base, False))]
+        if sum(link for _, link in lines) >= max(2, 0.6 * len(lines)):
+            for link, group in itertools.groupby(lines, key=lambda x: x[1]):
+                nodes = [ln for ln, _ in group]
+                if link and len(nodes) > 1:
+                    blocks.append({"type": "list", "ordered": False, "items": [clean_text(_squash(_inline(ln, base, False))) for ln in nodes],
+                                   "md": [clean_text(md_line_start(_squash(_inline(ln, base, True)))) for ln in nodes]})
+                else:
+                    for ln in nodes:
+                        add_text(ln)
+        else:
+            add_text(run)
         for node in run:
             if isinstance(node, Tag):
                 for img in ([node] if node.name == "img" else node.find_all("img")):
@@ -843,7 +911,10 @@ def extract_document(html: str, url: str, rendered: bool = False) -> dict:
     work = parse_html(html)
     remove_clutter(work)
     codes = _set_code_aside(work)
+    pictures = _number_images(work)
     cleaned_html = _guard_spaces(str(work))
+    for img, src in pictures:
+        img["src"] = src
 
     extractor = "heuristic"
     container: Tag | None = None
@@ -859,13 +930,20 @@ def extract_document(html: str, url: str, rendered: bool = False) -> dict:
         if out:
             out = _fix_inline_code(out.replace(_SPACE_MARK, ""))
             tsoup = BeautifulSoup(out, "lxml")
+            for img in tsoup.find_all("img"):
+                if (m := _NUMBERED.search(img.get("src") or "")) and int(m[1]) < len(pictures):
+                    img["src"] = pictures[int(m[1])][1]
             if len(tsoup.get_text(" ", strip=True)) > 150:
                 container = tsoup.body or tsoup
                 extractor = "trafilatura"
 
     # tables as the page has them, for the swap below (before anything else changes the tree)
     originals = [t for t in (parse_table(el) for el in work.find_all("table") if not is_layout_table(el)) if t]
-    records = detect_records(work, base)
+    try:
+        records = detect_records(work, base)
+    except Exception:  # noqa: BLE001  (an extra, never a reason to lose the page)
+        log.exception("Looking for repeated items failed on %s", url)
+        records = None
     for el in work.select(_LAYOUT_DROP):
         if not _gone(el) and not (el.name == "aside" and el.find("h1")):
             el.decompose()
@@ -937,8 +1015,9 @@ def extract_document(html: str, url: str, rendered: bool = False) -> dict:
     }
     doc["site_type"], doc["site_type_signals"] = classify(full, url, doc)
     if records:
-        # "main": the repeated items are what this page is about, not a "related posts" box
-        records["main"] = records.pop("words") >= 0.5 * max(1, words) and len(records["rows"]) >= 4
+        # "main": the repeated items are what this page is about, not a menu or a "related posts" box
+        probes = records.pop("probes")
+        records["main"] = records.pop("words") >= 0.5 * max(1, words) and len(records["rows"]) >= 4 and _in_content(records, probes, doc)
         doc["records"] = records
     if any(t.get("truncated") for t in tables):
         doc["warnings"] = [f"A table on this page has more than {MAX_TABLE_ROWS:,} rows; only the first {MAX_TABLE_ROWS:,} were kept."]
@@ -946,6 +1025,15 @@ def extract_document(html: str, url: str, rendered: bool = False) -> dict:
         doc.setdefault("warnings", []).append(f"This page lists {len(records['rows']) + more:,} items; the first {len(records['rows']):,} are in the "
                                               "Items table.")
     return clean_value(doc)
+
+
+def _in_content(records: dict, probes: list[str], doc: dict) -> bool:
+    """Most of the items are part of the page's content, and look like items: nearly all have a title."""
+    def letters(t: str) -> str:
+        return re.sub(r"\W+", "", t).lower()
+    text = letters(document_text(doc))
+    found = sum(bool(n) and n in text for n in (letters(p[:200])[:40] for p in probes))
+    return found >= 0.5 * len(probes) and sum(bool(r.get("title")) for r in records["rows"]) >= 0.75 * len(records["rows"])
 
 
 _SPACE_MARK = "\ue000"
@@ -1000,6 +1088,9 @@ def _heuristic_is_better(meta: dict, t_blocks: list[dict], t_tables: list[dict],
     h_heads = sum(b["type"] == "heading" for b in h_blocks)
     if sum(b["type"] == "code" for b in h_blocks) > sum(b["type"] == "code" for b in t_blocks) and h_words <= 2 * t_words + 100:
         return True
+    longest_t, longest_h = (max((_words([b]) for b in blocks), default=0) for blocks in (t_blocks, h_blocks))
+    if len(t_blocks) <= 2 and len(h_blocks) >= 5 and longest_t > 1.3 * longest_h and 0.8 * _words(t_blocks) <= _words(h_blocks) <= 1.5 * _words(t_blocks):
+        return True                                        # the same text, but Trafilatura put it all in one paragraph
     if is_article:
         # What surrounds an article ("more stories") isn't more content, so switch only when text
         # was clearly lost, or a data table was. Thresholds tuned on 181 labelled pages

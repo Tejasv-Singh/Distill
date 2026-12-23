@@ -174,7 +174,7 @@ async def lifespan(_: FastAPI):
     await asyncio.gather(*_tasks, return_exceptions=True)      # lets jobs close their browsers
 
 
-app = FastAPI(title="Distill API", version="2.1.0", lifespan=lifespan,
+app = FastAPI(title="Distill API", version="2.1.1", lifespan=lifespan,
               description="Scrape websites into a structured document, then turn it into any format.")
 
 

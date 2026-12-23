@@ -173,6 +173,213 @@ def test_an_article_is_not_mistaken_for_a_listing():
     assert not (d.get("records") or {}).get("main")
 
 
+SENTENCE = "This part explains one idea with ordinary words and links to a <a href='/wiki/Topic'>related topic</a> on the way. "
+
+
+def _items(card, n=9, url="https://shop.example/lamps"):
+    d = doc(f"<main><h1>All lamps</h1><div class='grid'>{''.join(card(i) for i in range(n))}</div></main>", url=url)
+    return d.get("records") or {"rows": [], "columns": [], "main": None}
+
+
+@pytest.mark.parametrize("card, expected", [
+    (lambda i: f"<div class='card'><a href='/p/{i}'><img src='/{i}.jpg'><h3>Lamp {i}</h3><p>Good light for desk {i}</p></a></div>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3", "image": "https://shop.example/3.jpg"}),
+    (lambda i: f"<a class='card' href='/p/{i}'><h3>Lamp model {i}</h3><p>Good light for desk {i}</p></a>",
+     {"title": "Lamp model 3", "link": "https://shop.example/p/3"}),
+    (lambda i: f"<article class='card'><a class='cover' href='/p/{i}' aria-label='Lamp {i}'></a><h3>Lamp {i}</h3><p>Good light for desk {i}</p></article>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3"}),
+    (lambda i: f"<div class='card'><a class='wish' href='/wishlist/{i}'>Save</a><h3><a href='/p/{i}'>Lamp {i}</a></h3><b class='price'>${i}.50</b></div>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3", "price": "$3.50"}),
+    (lambda i: f"<div class='card'><h3>Lamp {i}</h3><p>Good light for desk {i}</p><a class='btn' href='/p/{i}'>View details</a></div>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3"}),
+    (lambda i: f"<li class='product'><a href='/p/{i}'><h2>Lamp {i}</h2><span class='price'>"        # WooCommerce, some on sale
+               + (f"<del><span class='amount'><bdi>₹{i}999</bdi></span></del> <ins><span class='amount'><bdi>₹{i}499</bdi></span></ins>" if i % 2 else
+                  f"<span class='amount'><bdi>₹{i}999</bdi></span>") + "</span></a></li>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3", "price": "₹3499", "old_price": "₹3999"}),
+    (lambda i: f"<div class='card'><h3><a href='/p/{i}'>Lamp {i}</a></h3>" + (f"<b class='sale-price'>${i}.10</b>" if i in (3, 7) else f"<b class='price'>${i}.50</b>") + "</div>",
+     {"title": "Lamp 3", "price": "$3.10"}),
+    (lambda i: f"<div class='card'><h3><a href='/p/{i}'>Lamp {i}</a></h3><b class='price'>${i}.50</b>" + ("<i class='stock'>Sold out</i>" if i == 3 else "") + "</div>",
+     {"title": "Lamp 3", "price": "$3.50", "availability": "Sold out"}),
+    (lambda i: f"<div class='row'><div class='cell'><a href='/p/{i}'>Lamp {i}</a></div><div class='cell'>{i}0 cm</div><div class='cell'>{i} kg</div></div>",
+     {"title": "Lamp 3", "link": "https://shop.example/p/3", "cell": "30 cm", "cell_2": "3 kg"}),
+    (lambda i: f"<div class='film'><h3>Film {i}</h3><p>{'A long summary of what happens in the film and to whom. ' * 5}</p><span class='year'>200{i}</span><span class='country'>{'India' if i % 2 else 'Iran'}</span></div>",
+     {"title": "Film 3", "year": "2003", "country": "India"}),
+], ids=["whole card is a link", "card is the link", "link stretched over the card", "wishlist link first", "link on a button", "old and new price",
+        "sale price has another class", "label on one item only", "table made of divs", "films without links"])
+def test_card_layouts(card, expected):
+    r = _items(card)
+    assert len(r["rows"]) == 9 and r["main"], r
+    assert {k: r["rows"][3].get(k) for k in expected} == expected
+    assert all(row["title"] and (row["link"] if "link" in expected else True) and (row["price"] if "price" in expected else True) for row in r["rows"])
+
+
+def _hashed(i):
+    """An Indian shop whose build tool scrambles the class names."""
+    return (f"<div class='cPHDOP'><div class='_75nlfW'><div data-id='M{i}'><a class='CGtC98' href='/phone-{i}/p/itm{i}'><div class='DByuf4'><img src='/{i}.jpeg?q=70'></div>"
+            f"<div class='yKfJKb'><div class='KzDlHZ'>Phone {i} (Midnight Black, 64 GB)</div><div class='G4BRas'><ul><li class='J+igdf'>{i} GB RAM</li><li class='J+igdf'>1{i} cm display</li></ul></div>"
+            f"<div class='hl05eU'><div class='Nx9bqj'>₹{i + 9},499</div><div class='yRaY8j'>₹<!-- -->{i + 12},999</div><div class='UkUFwK'><span>1{i}% off</span></div></div></div></a></div></div></div>")
+
+
+def _woo(i):
+    now = f"<span class='amount'><bdi><span class='symbol'>₹</span>{i}499.00</bdi></span>"
+    was = f"<del aria-hidden='true'><span class='amount'><bdi><span class='symbol'>₹</span>{i}999.00</bdi></span></del><span class='screen-reader-text'>Original price was: ₹{i}999.00.</span>"
+    return (f"<li class='product type-product post-{i}'><a href='/product/lamp-{i}/'>{'<span class=onsale>Sale!</span>' if i % 2 else ''}<img src='/l{i}.jpg'><h2 class='loop-product__title'>Lamp {i}</h2>"
+            f"<span class='price'>{was if i % 2 else ''}<ins>{now}</ins><span class='screen-reader-text'>Current price is: ₹{i}499.00.</span></span></a><a href='?add-to-cart={i}' class='button'>Add to cart</a></li>")
+
+
+def _shopify(i):
+    label = "<span class='visually-hidden'>{}</span>".format
+    was = f"<s class='price-item price-item--regular'>{f'Rs. {i},999.00' if i % 3 == 0 else ''}</s>"
+    return (f"<li class='grid__item'><div class='card-wrapper'><div class='card__content'><h3 class='card__heading'><a href='/products/lamp-{i}'>Desk lamp {i}</a></h3><div class='price'><div class='price__regular'>{label('Regular price')}"
+            f"<span class='price-item price-item--regular'>Rs. {i},299.00</span></div><div class='price__sale'>{label('Regular price')}<span>{was}</span>{label('Sale price')}<span class='price-item price-item--sale'>Rs. {i},299.00</span></div></div></div></div></li>")
+
+
+def _job(i):
+    return (f"<li><div class='base-card job-search-card'><a class='base-card__full-link' href='/jobs/view/{i}'><span class='sr-only'>Python Developer {i}</span></a><div class='base-search-card__info'><h3 class='base-search-card__title'>Python Developer {i}</h3>"
+            f"<h4 class='base-search-card__subtitle'><a href='/company/{i}'>Company {i}</a></h4><span class='job-search-card__location'>Pune, India</span><time datetime='2026-12-1{i}'>{i} days ago</time></div></div></li>")
+
+
+def _question(i):
+    stat = "<div class='s-post-summary--stats-item'><span class='s-post-summary--stats-item-number'>{}</span> <span class='s-post-summary--stats-item-unit'>{}</span></div>".format
+    return (f"<div class='s-post-summary'><div class='s-post-summary--stats'>{stat(i, 'votes')}{stat(i % 4, 'answers')}</div><div class='s-post-summary--content'><h3 class='s-post-summary--content-title'><a href='/questions/{i}'>How do I read file {i}?</a></h3>"
+            f"<div class='s-post-summary--content-excerpt'>I have a large file and want to read part {i} of it without loading all of it ...</div></div></div>")
+
+
+def _repository(i):
+    return (f"<li class='col-12 d-flex public source' itemprop='owns' itemscope><div class='col-10'><h3><a href='/ann/repo{i}' itemprop='name codeRepository'>repo{i}</a> <span class='Label'>Public</span></h3>"
+            f"<p class='col-9 color-fg-muted' itemprop='description'>Tools for maps, part {i}</p><div class='f6 color-fg-muted'><span class='ml-0 mr-3'><span class='repo-language-color'></span><span itemprop='programmingLanguage'>{'Python' if i % 2 else 'Rust'}</span></span></div></div></li>")
+
+
+@pytest.mark.parametrize("card, expected", [
+    (_hashed, {"title": "Phone 3 (Midnight Black, 64 GB)", "link": "https://shop.example/phone-3/p/itm3", "price": "₹12,499", "old_price": "₹15,999", "text": "3 GB RAM", "text_2": "13 cm display"}),
+    (_woo, {"title": "Lamp 3", "link": "https://shop.example/product/lamp-3/", "price": "₹3499.00", "old_price": "₹3999.00"}),
+    (_shopify, {"title": "Desk lamp 3", "link": "https://shop.example/products/lamp-3", "price": "Rs. 3,299.00", "old_price": "Rs. 3,999.00"}),
+    (_job, {"title": "Python Developer 3", "link": "https://shop.example/jobs/view/3", "subtitle": "Company 3", "location": "Pune, India", "date": "2026-12-13"}),
+    (_question, {"title": "How do I read file 3?", "link": "https://shop.example/questions/3", "stats_item_number": "3", "stats_item_number_2": "3"}),
+    (_repository, {"title": "repo3", "link": "https://shop.example/ann/repo3", "description": "Tools for maps, part 3", "programming_language": "Python"}),
+], ids=["scrambled class names", "WooCommerce", "Shopify", "job board", "questions", "repositories"])
+def test_lists_of_well_known_sites(card, expected):
+    r = _items(card)
+    row = r["rows"][3]
+    assert len(r["rows"]) == 9 and r["main"] and {k: row.get(k) for k in expected} == expected
+    assert set(row) - set(expected) <= {"image", "tags", "description", "availability", "text", "text_3"}     # no columns of labels or copies
+    assert all(x["title"] and x["link"] and (x["price"] if "price" in expected else True) for x in r["rows"])
+
+
+def test_prices_that_are_not_an_old_price():
+    r = _items(lambda i: f"<div class='card'><h3><a href='/p/{i}'>Lamp {i}</a></h3><b class='price'>₹{i + 1},499</b><span class='price-note'>₹40 delivery</span><span class='unit-price'>₹{i + 1}9/kg</span></div>")
+    assert r["rows"][3]["price"] == "₹4,499" and "old_price" not in r["columns"]
+    r = _items(lambda i: f"<div class='card'><h3><a href='/p/{i}'>Lamp {i}</a></h3><s class='price'>₹{i + 1},499</s></div>")
+    assert r["rows"][3]["price"] == "₹4,499"                    # the only one there is
+
+
+def test_front_page_whose_stories_are_promos():
+    """The BBC's: headlines in class="promo-text". They used to be thrown away as advertising."""
+    story = "<li><div class='promo-image'><img src='/{0}.jpg' alt='Photo {0}'></div><div class='promo-text'><h3><a href='/hindi/articles/c{0}'>हिमाचल में बारिश की ख़बर {0}</a></h3><p>राज्य के कई ज़िलों में भारी बारिश के बाद सड़कें बंद हैं, ख़बर {0}</p></div></li>".format
+    d = doc("<main><h2>प्रमुख समाचार</h2><ul>" + "".join(story(i) for i in range(12)) + "</ul></main><div class='promo'><a href='/app'>Get our app</a></div>")
+    assert document_text(d).count("हिमाचल में बारिश") == 12 and len(d["images"]) == 12
+    assert d["records"]["main"] and d["records"]["rows"][3]["link"] == "https://site.example/hindi/articles/c3"
+    ad = doc(f"<article><h1>Story</h1>{FILL * 3}<div class='promo'><h3><a href='/buy'>Buy our umbrella today</a></h3></div></article>")
+    assert "umbrella" not in document_text(ad)
+
+
+def test_an_error_in_item_detection_does_not_lose_the_page(monkeypatch):
+    from app.scraping import extractor
+    monkeypatch.setattr(extractor, "detect_records", lambda *a: 1 / 0)
+    d = doc(f"<article><h1>Story</h1>{FILL * 3}</article>")
+    assert "normal sentence" in document_text(d) and "records" not in d
+
+
+def test_quotes_keep_the_author_link_and_lose_the_label():
+    r = _items(lambda i: f"<div class='quote'><span class='text'>“Saying number {i} is short but means a great deal.”</span><span>by <small class='author'>Author {i}</small>"
+                         f"<a href='/author/{i}'>(about)</a></span><div class='tags'>Tags: <a class='tag' href='/tag/a{i}'>life{i}</a><a class='tag' href='/tag/b{i}'>love{i}</a></div></div>")
+    assert r["rows"][2]["link"] == "https://shop.example/author/2" and r["rows"][2]["tags"] == "life2; love2"
+    assert not any("Tags:" in str(v) for row in r["rows"] for v in row.values())
+
+
+@pytest.mark.parametrize("section", [
+    lambda i: f"<section><h2 id='s{i}'>Part {i}</h2>{'<p>' + SENTENCE * 4 + '</p>'}</section>",
+    lambda i: f"<div class='css-story'><p>{SENTENCE * 3} The deal of May {i + 1}, 2024 was worth $20 billion to the farmers of the country.</p><p>{SENTENCE}</p></div>",
+    lambda i: f"<dl class='py function'><dt class='sig' id='m.f{i}'><span class='pre'>m.</span><span class='name'>f{i}</span>(<em>x</em>)<a class='headerlink' href='#m.f{i}'>¶</a></dt><dd><p>{SENTENCE * 3}</p></dd></dl>",
+    lambda i: f"<div class='markdown-heading'><h2>Part {i} of it</h2><a class='anchor' href='#part-{i}'></a></div><p>{SENTENCE * 2}</p>",
+], ids=["sections", "paragraphs with prices and dates", "functions in documentation", "headings with an anchor"])
+def test_parts_of_an_article_are_not_items(section):
+    r = _items(section, 8)
+    assert not r["rows"], r["rows"][:2]
+
+
+def test_related_stories_beside_an_article_are_not_the_main_list():
+    story = "".join(f"<p>Sentence {i} of the story tells what happened on that day in the town by the river.</p>" for i in range(12))
+    more = "".join(f"<li class='teaser'><a href='/s/{i}'><h4>Another story {i} from the same week</h4></a><p>Teaser {i} that says what the other story is about, in one line.</p></li>" for i in range(30))
+    d = doc(f"<article><h1>The flood</h1>{story}</article><div class='more'><ul>{more}</ul></div>", "<meta property='og:type' content='article'>")
+    assert "Another story 7" not in document_text(d) and not (d.get("records") or {}).get("main")
+    assert "Sentence 3 of the story" in data_x.to_csv([d], {})[0].decode("utf-8-sig")
+
+
+def test_old_government_page_keeps_its_links():
+    """India Meteorological Department, Shimla: titles in <u>, links on lines of their own. Trafilatura makes one paragraph of it."""
+    def box(title, links):
+        return f"<div style='border-style: solid'><u class='redfont'>{title}</u><!-- <a href='old.pdf'>Old</a> --><br>" + "<br>".join(f"<a href='{h}'>{t}</a>" for t, h in links) + "</div>"
+    d = doc("<div class='row'><font size=6>Meteorological Centre, Shimla</font><br><font size=6>MONSOON IN HP - 2024</font></div><div class='row'><div class='col-md-2 leftmenu'>"
+            + box("Monsoon Statistics", [("Report on SouthWest Monsoon 2024", "m24.pdf"), ("Advance Of SouthWest Monsoon 2024", "onset.JPG"), ("Withdrawal Of SouthWest Monsoon 2024", "wd.png")])
+            + box("Seasonal Rainfall", [("Monthwise Seasonal Rainfall Table", "mm.pdf"), ("Cummulative Rainfall Table", "ym.pdf")])
+            + box("Summary of 6 Years", [(f"Monsoon in {y}", f"main{y}.html") for y in range(2018, 2024)])
+            + box("Weekly Activity", [("Weekly Rainfall", "wr.pdf"), ("Time Series of Weekly Rainfall", "wr.JPG")])
+            + "</div><center><iframe src='m24.pdf'></iframe></center></div>", url="https://met.example/shimla/monsoon/main2024.html")
+    assert len(d["links"]) == 13 and any(lk["url"] == "https://met.example/shimla/monsoon/main2019.html" for lk in d["links"])
+    lists = [b["items"] for b in d["content"] if b["type"] == "list"]
+    assert ["Report on SouthWest Monsoon 2024", "Advance Of SouthWest Monsoon 2024", "Withdrawal Of SouthWest Monsoon 2024"] in lists
+    assert [r["title"] for r in d["records"]["rows"]] == ["Monsoon Statistics", "Seasonal Rainfall", "Summary of 6 Years", "Weekly Activity"]
+
+
+def test_lines_of_text_stay_text():
+    d = doc(f"<main><h1>Office</h1>{FILL}<p>12 Mall Road<br>Shimla<br><a href='/map'>Map</a></p><div>See <a href='/a'>this</a><br>or <a href='/b'>that</a> page</div></main>")
+    assert not [b for b in d["content"] if b["type"] == "list"] and "12 Mall Road Shimla" in document_text(d)
+
+
+def test_editing_links_are_not_content():
+    d = doc("<main><h1>Topic</h1>" + "".join(
+        f"<section><div class='mw-heading'><h2>History {i}</h2><span class='mw-editsection'><span>[</span><a href='/w/index.php?action=edit&section={i}'>edit</a><span>]</span></span></div>"
+        f"<table class='ambox'><tr><td>This section contains instructions or advice.</td></tr></table>{FILL}</section>" for i in range(4))
+        + f"<h2>Notes<a class='headerlink' href='#notes'>¶</a></h2>{FILL}</main>")
+    t = document_text(d)
+    assert "edit" not in t and "advice" not in t and "¶" not in t and t.count("History") == 4
+
+
+@pytest.mark.parametrize("attrs, src", [
+    ("src='data:image/gif;base64,R0' srcset='/small.jpg 300w, /big.jpg 900w, '", "/big.jpg"),
+    ("srcset='https://cdn.example/w_900,h_600/a.jpg 900w, https://cdn.example/w_300,h_200/a.jpg 300w'", "https://cdn.example/w_900,h_600/a.jpg"),
+    ("src='/placeholder.gif' data-src='/real.jpg'", "/real.jpg"), ("srcset='/only.jpg'", "/only.jpg"), ("src='' srcset=' , '", None),
+])
+def test_addresses_of_lazy_images(attrs, src):
+    assert_images(attrs, src)
+
+
+@pytest.mark.parametrize("attrs, src", [
+    ("src='https://images.cdn.example/photo-15?w=900&fm=webp'", "https://images.cdn.example/photo-15?w=900&fm=webp"),
+    ("src='https://count.example/na/bf34' width='1' height='1'", None),
+    ("src='/fallback.svg' data-src='/real.jpg' width='0' height='0'", "/real.jpg"),
+    ("data-src='data:image/gif;base64,R0' data-srcset='/s.jpg 300w, /real.jpg 980w' width='3' height='2'", "/real.jpg"),
+    ("src='/missing-image.svg' data-srcset='/s.jpg 320w, /real.jpg 1200w, /huge.jpg 4000w'", "/real.jpg"),
+    ("src='//:0'", None),
+], ids=["address without .jpg", "invisible counter", "size not known yet", "ratio as size", "stand-in picture", "no address yet"])
+def test_pictures_and_counters(attrs, src):
+    assert_images(attrs, src)
+
+
+def test_page_that_uses_our_own_stand_in_address():
+    d = doc(f"<main><h1>Photo</h1>{FILL}<p><img src='https://image.invalid/99999.jpg'></p><graphic src='https://image.invalid/77777.jpg'></graphic>{FILL}</main>")
+    assert d["images"][0]["src"] == "https://image.invalid/99999.jpg"
+
+
+def assert_images(attrs, src):
+    want = src and (src if src.startswith("http") else "https://shop.example" + src)
+    d = doc(f"<main><h1>Photo</h1>{FILL}<p><img {attrs}></p>{FILL}</main>", url="https://shop.example/x")
+    assert [i["src"] for i in d["images"]] == ([want] if want else [])
+    r = _items(lambda i: f"<div class='card'><a href='/p/{i}'><img {attrs}></a><h3><a href='/p/{i}'>Lamp {i}</a></h3></div>", 3)
+    assert {row.get("image") for row in r["rows"]} == {want}
+
+
 # ------------------------------------------------------- text survives Markdown and HTML
 def test_special_characters_are_not_read_as_markdown():
     d = doc(f"<article><h1>Docs</h1>{FILL}<p>Edit the __init__ file and copy *.txt and *.md files, then run a_b_c.</p>"

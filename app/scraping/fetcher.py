@@ -85,6 +85,8 @@ def detect_bot_wall(status: int, headers: dict, html: str) -> bool:
 
 
 def looks_like_js_shell(html: str) -> bool:
+    if not re.search(r"<script\b", html, re.I):
+        return False                                       # just a short page
     words = visible_words(html)
     markers = ('id="root"', 'id="app"', "id='root'", "__NEXT_DATA__", "ng-version", "data-reactroot", 'id="__nuxt"')
     return words < 80 or (words < 250 and any(m in html for m in markers))

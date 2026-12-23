@@ -528,9 +528,18 @@ function docText(d) {
   return d.content.map((b) => b.type === "list" ? b.items.map((x, i) => "  ".repeat(b.levels?.[i] || 0) + "- " + plainItem(b, x)).join("\n")
     : b.type === "table" ? [d.tables[b.table].headers, ...d.tables[b.table].rows].map((r) => r.join("\t")).join("\n") : b.text || "").filter(Boolean).join("\n\n");
 }
+// addresses in a table: short, clickable, the whole one on hover ("a; b" is a list of them)
+function tableCell(c) {
+  const parts = String(c ?? "").split("; ");
+  if (!parts.every((u) => /^https?:\/\/\S+$/i.test(u))) return h("td", { text: c });
+  return h("td", {}, parts.map((u) => {
+    const t = u.replace(/^https?:\/\/(www\.)?/i, "");
+    return h("a", { href: safeHref(u), target: "_blank", rel: "noopener noreferrer nofollow", title: u, class: "cell-link", text: t.length > 44 ? `${t.slice(0, 26)}…${t.slice(-16)}` : t });
+  }));
+}
 function dataTable(headers, rows) {
   return h("div", { class: "dtable" }, h("table", {}, h("thead", {}, h("tr", {}, ...headers.map((x) => h("th", { text: x })))),
-    h("tbody", {}, ...rows.map((r) => h("tr", {}, ...r.map((c) => h("td", { text: c })))))));
+    h("tbody", {}, ...rows.map((r) => h("tr", {}, ...r.map(tableCell))))));
 }
 function renderDoc(d) {
   const out = h("article", { class: "doc" });

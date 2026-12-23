@@ -1,4 +1,5 @@
 :root{
+  color-scheme:light;
   --bg:#fafaf9; --panel:#ffffff; --ink:#18181b; --muted:#71717a; --faint:#a1a1aa; --line:#e4e4e7; --line2:#f1f1f3;
   --accent:#4f46e5; --accent-2:#4338ca; --accent-soft:#eef2ff; --accent-ink:#ffffff;
   --ok:#15803d; --ok-soft:#dcfce7; --warn:#b45309; --warn-soft:#fef3c7; --bad:#b91c1c; --bad-soft:#fee2e2;
@@ -7,6 +8,7 @@
   --sans:"Inter","Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
 }
 :root[data-theme=dark]{
+  color-scheme:dark;
   --bg:#0c0c0e; --panel:#141417; --ink:#f4f4f5; --muted:#a1a1aa; --faint:#71717a; --line:#27272a; --line2:#1c1c20;
   --accent:#818cf8; --accent-2:#a5b4fc; --accent-soft:#1e1b4b; --accent-ink:#0c0c0e;
   --ok:#4ade80; --ok-soft:#052e16; --warn:#fbbf24; --warn-soft:#2a1d05; --bad:#f87171; --bad-soft:#2a0b0b;
@@ -132,7 +134,8 @@ table.list tr:hover td{background:var(--line2)}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .stat{background:var(--line2);border-radius:9px;padding:10px 12px}
 .stat b{display:block;font-size:20px;letter-spacing:-.02em} .stat span{font-size:12px;color:var(--muted)}
-.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow:auto hidden;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
 .tabs button{border:0;background:none;padding:10px 14px;font-size:14px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;font-weight:500;white-space:nowrap}
 .tabs button.on{color:var(--ink);border-bottom-color:var(--accent)}
 .cta{display:flex;align-items:center;gap:16px;background:var(--accent-soft);border:1px solid color-mix(in srgb,var(--accent) 20%,transparent);border-radius:var(--radius);padding:18px 20px;margin-bottom:20px}
@@ -160,7 +163,8 @@ table.list tr:hover td{background:var(--line2)}
 .dtable{overflow:auto;border:1px solid var(--line);border-radius:9px;margin:10px 0 16px;max-height:420px}
 .dtable table{border-collapse:collapse;width:100%;font-size:13px}
 .dtable th{position:sticky;top:0;background:var(--line2);text-align:left;font-weight:600}
-.dtable th,.dtable td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top;max-width:360px}
+.dtable th,.dtable td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top;max-width:360px;overflow-wrap:break-word}
+.cell-link{display:block}
 .btype{font-size:10.5px;color:var(--faint);font-family:var(--mono);text-transform:uppercase;letter-spacing:.04em}
 
 /* output config */

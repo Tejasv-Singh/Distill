@@ -82,6 +82,7 @@ def test_js_rendering(demo_url):
 def test_js_shell_detection():
     assert looks_like_js_shell('<html><body><div id="root"></div><script>x</script></body></html>')
     assert not looks_like_js_shell("<html><body><p>" + "word " * 400 + "</p></body></html>")
+    assert not looks_like_js_shell("<html><body><h1>Example Domain</h1><p>A short page without any script.</p></body></html>")
 
 
 def test_clutter_removal_keeps_content():

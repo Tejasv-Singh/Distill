@@ -25,7 +25,7 @@ URL(s) ──► fetch (static or headless browser, SSRF-guarded)
 | **Input** | Single URL, a list of URLs, or a whole-site crawl. URL validation. A live 5-stage progress view (connecting → fetching → extracting → structuring → preparing). |
 | **Fetching** | Static HTTP with an automatic switch to headless Chromium for JavaScript pages. Infinite-scroll steps and wait-for-selector options. Reads every text encoding a browser reads. Retries once when a server is busy, and over HTTP when HTTPS can't connect. |
 | **Extraction** | Main content via Trafilatura, with a structural fallback for product grids and card layouts. Removes cookie banners, ads, navigation, sidebars, comments and popups. Keeps the heading hierarchy, paragraphs, lists, tables (with captions, header rows and merged cells), code exactly as written, quotes, images and links. |
-| **Items** | Repeated items on a page (products, datasets, posts, search results) are found automatically and become a table: title, link, description, price, date, rating, tags… One click gives CSV or XLSX. No selectors, no AI. |
+| **Items** | Repeated items on a page (products, datasets, posts, search results) are found automatically and become a table: title, link, description, price (and the old price when there's a discount), date, rating, tags… Related stories beside an article and menus are kept apart from the page's own list. One click gives CSV or XLSX. No selectors, no AI. |
 | **Metadata** | Title, description, author, publish date, language, canonical URL, Open Graph, JSON-LD, keywords, and the **site type** (blog, news, article, documentation, product, listing, report, research, forum, homepage) with the signals that decided it. |
 | **Crawling** | Max pages and depth (hard caps on the server), include/exclude patterns (substring, glob, or `re:` regex), same-site lock, sitemap discovery (robots.txt `Sitemap:`, sitemap indexes, gzip), "next page" pagination (found automatically or by selector), robots.txt rules and crawl-delay, a minimum delay between requests, and **page selection** (list candidate pages, then tick exactly the ones you want). Pages appear as they are scraped, and a stopped or failed crawl keeps them. |
 | **Precise mode** | Optional CSS selectors for exactly the fields you want from repeating items. These feed the CSV/XLSX exports. |
@@ -252,14 +252,14 @@ Gemini and compatible services through Chat Completions.
 
 ```bash
 pip install -r requirements-dev.txt   # adds pytest, and PGlite (needs Node.js) for the PostgreSQL tests
-python -m pytest -q                   # 227 tests, about two minutes
+python -m pytest -q                   # 267 tests, about two minutes
 python scripts/stress_test.py         # random actions by several users at once, against awkward websites
 ```
 
 | File | Covers |
 |---|---|
 | `test_security`, `test_robustness` | Address checks (private ranges in every disguise, redirects, frames, scripts and WebSockets in the browser), encodings, broken and endless answers, crawling, robots.txt, sitemaps, cancelling |
-| `test_extraction`, `test_quality` | Every demo page type, layouts that lose content, old HTML with unclosed tags, code, merged cells, repeated items, formulas, long tables, Hindi and Asian PDFs, pages built to take for ever |
+| `test_extraction`, `test_quality` | Every demo page type, layouts that lose content, old HTML with unclosed tags, code, merged cells, lazy-loaded pictures, repeated items (as WooCommerce, Shopify, job boards, Stack Overflow and GitHub build them), formulas, long tables, Hindi and Asian PDFs, pages built to take for ever |
 | `test_ai_and_exports`, `test_providers`, `test_chat` | Citations, invented numbers, injection flagging, chunking, the assistant from scrape to export, and the wire formats of Anthropic, OpenAI, Gemini and compatible services against strict stand-ins |
 | `test_api`, `test_access` | Full workflows, private workspaces, password mode, deleting and stopping things in the middle |
 | `test_deployment` | A read-only app directory as on Vercel, real PostgreSQL via PGlite, the missing-database guard, stale-job cleanup, storage backends |
