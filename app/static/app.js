@@ -6,6 +6,8 @@ const $ = (s, el = document) => el.querySelector(s);
 const app = $("#app");
 let timers = [];
 let CONFIG = null;
+let view = 0;            // number of the current screen; work started by an earlier one must not draw any more
+let leaveCheck = null;   // set by the editor: returns false to stay on the page
 
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -46,6 +48,11 @@ async function api(path, opts = {}) {
   if (r.status === 204) return null;
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json().catch(() => ({})) : await r.text();
+  if (r.status === 401 && CONFIG?.access.mode === "password" && path !== "/api/login") {
+    CONFIG.access.signed_in = false;
+    viewLogin();
+    throw new Error("Please sign in.");
+  }
   if (!r.ok) {
     let d = body && body.detail;
     if (Array.isArray(d)) d = d.map((x) => (x.msg || "").replace(/^Value error, /, "")).join(" ");
@@ -53,8 +60,22 @@ async function api(path, opts = {}) {
   }
   return body;
 }
-function every(ms, fn) { const id = setInterval(fn, ms); timers.push(id); return id; }
-function clearTimers() { timers.forEach(clearInterval); timers = []; }
+/* Repeat fn, waiting for each run to finish first. Stops when the user leaves the screen. */
+function every(ms, fn) {
+  const mine = view, job = { stopped: false };
+  const tick = async () => {
+    if (job.stopped || mine !== view) return;
+    if (!document.hidden) await fn();
+    if (!job.stopped && mine === view) job.timer = setTimeout(tick, ms);
+  };
+  job.timer = setTimeout(tick, ms);
+  timers.push(job);
+  return job;
+}
+function stopTimer(job) { if (job) { job.stopped = true; clearTimeout(job.timer); } }
+function clearTimers() { timers.forEach(stopTimer); timers = []; }
+/* For after an await: is the screen that started this still showing? */
+function stillHere() { const mine = view; return () => mine === view; }
 function modal({ title, body, confirm = "Confirm", danger = false, onConfirm }) {
   const close = () => scrim.remove();
   const btn = h("button", { class: "btn " + (danger ? "danger" : "primary"), text: confirm });
@@ -65,6 +86,15 @@ function modal({ title, body, confirm = "Confirm", danger = false, onConfirm }) 
       h("div", { class: "row", style: "justify-content:flex-end;margin-top:18px" },
         h("button", { class: "btn", text: "Cancel", onclick: close }), btn)));
   document.body.append(scrim);
+  scrim.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+    if (e.key === "Enter" && e.target.tagName === "INPUT") { e.preventDefault(); btn.click(); }
+    if (e.key === "Tab") {                       // keep the focus inside the dialog
+      const f = [...scrim.querySelectorAll("input,textarea,select,button")].filter((x) => !x.disabled);
+      const edge = e.shiftKey ? f[0] : f[f.length - 1];
+      if (document.activeElement === edge) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
+    }
+  });
   setTimeout(() => (scrim.querySelector("input,textarea,select") || btn).focus(), 30);
 }
 async function copyText(text) {
@@ -101,16 +131,25 @@ const routes = [
   [/^#\/p\/(\w+)\/new$/, viewConfigure], [/^#\/o\/(\w+)$/, viewOutput],
   [/^#\/chat$/, () => viewChat(null)], [/^#\/chat\/(\w+)$/, viewChat],
 ];
+let shownHash = null;
 async function route() {
-  clearTimers();
   const hash = location.hash || "#/";
+  if (leaveCheck && hash !== shownHash && !leaveCheck()) { history.replaceState(null, "", shownHash); return; }
+  leaveCheck = null;
+  shownHash = hash;
+  view++;
+  const here = stillHere();
+  clearTimers();
+  document.querySelectorAll(".scrim").forEach((m) => m.remove());
+  if (CONFIG?.access.mode === "password" && !CONFIG.access.signed_in) return viewLogin();
   document.querySelectorAll("[data-nav]").forEach((a) =>
     a.classList.toggle("on", (a.dataset.nav === "home" && (hash === "#/" || hash === "")) || (a.dataset.nav === "history" && hash.startsWith("#/history")) || (a.dataset.nav === "chat" && hash.startsWith("#/chat"))));
   for (const [re, fn] of routes) {
     const m = hash.match(re);
     if (m) {
       app.replaceChildren(h("div", { class: "skeleton", style: "height:220px;margin-top:20px" }));
-      try { await fn(...m.slice(1)); } catch (e) { app.replaceChildren(errorView(e)); }
+      try { await fn(...m.slice(1)); } catch (e) { if (here()) app.replaceChildren(errorView(e)); }
+      if (!here()) return;
       app.focus({ preventScroll: true });
       window.scrollTo(0, 0);
       return;
@@ -123,9 +162,28 @@ function errorView(e) {
     h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn", text: "Retry", onclick: route }), h("a", { class: "btn", href: "#/", text: "Home" })));
 }
 window.addEventListener("hashchange", route);
+window.addEventListener("beforeunload", (e) => { if (leaveCheck && !leaveCheck(true)) e.preventDefault(); });
+
+// ----------------------------------------------------------------------- sign-in
+function viewLogin() {
+  view++;
+  clearTimers();
+  const input = h("input", { type: "password", class: "big", autocomplete: "current-password", "aria-label": "Password", placeholder: "Password" });
+  const err = h("div", { class: "url-error hidden", role: "alert" });
+  const btn = h("button", { class: "btn primary lg", type: "submit", text: "Sign in" });
+  app.replaceChildren(h("form", { class: "card login fade-in", onsubmit: async (e) => {
+    e.preventDefault(); btn.disabled = true; err.classList.add("hidden");
+    try {
+      await api("/api/login", { method: "POST", body: { password: input.value } });
+      CONFIG = await api("/api/config"); drawTopbar(); route();
+    } catch (x) { err.textContent = x.message; err.classList.remove("hidden"); btn.disabled = false; input.select(); }
+  } }, h("h1", { text: "Sign in" }), h("p", { class: "muted", text: "This Distill is protected with a password." }), input, err, btn));
+  input.focus();
+}
 
 // ----------------------------------------------------------------------- home
 async function viewHome() {
+  const here = stillHere();
   const state = { multi: false, mode: "single", render: "auto", selected: null };
   const urlInput = h("input", { class: "big", type: "url", placeholder: "Paste any website URL to get started...", "aria-label": "Website URL", autocomplete: "off" });
   const multiInput = h("textarea", { class: "hidden", placeholder: "One URL per line (up to 50)", "aria-label": "Website URLs" });
@@ -142,8 +200,9 @@ async function viewHome() {
       fld("Delay between pages (s)", n("c_delay", 1, 0, 30, 0.5)),
       fld("Include URLs matching", h("input", { type: "text", id: "c_inc", placeholder: "/blog/  or  */docs/*  or  re:^.*/p/\\d+" })),
       fld("Exclude URLs matching", h("input", { type: "text", id: "c_exc", placeholder: "/tag/, /login" })),
-      fld("“Next page” selector", h("input", { type: "text", id: "c_next", class: "mono", placeholder: "li.next a" }))),
+      fld("“Next page” selector", h("input", { type: "text", id: "c_next", class: "mono", placeholder: "li.next a" }), "only if automatic doesn't work")),
     h("div", { class: "row wrap", style: "gap:18px" },
+      chk("c_auto", "Follow “next page” links automatically", false),
       chk("c_same", "Stay on the same domain", true), chk("c_sitemap", "Use sitemap.xml", false), chk("c_robots", "Respect robots.txt", true)),
     h("div", { class: "row wrap" }, h("button", { type: "button", class: "btn", text: "Discover pages to choose from…", onclick: discover }),
       h("span", { class: "small muted", id: "pickInfo" })),
@@ -173,11 +232,13 @@ async function viewHome() {
     crawlBox, precise);
 
   async function discover() {
-    const url = urlInput.value.trim();
+    const url = (state.multi ? multiInput.value.trim().split(/\s+/)[0] : urlInput.value.trim());
     if (!url) return showErr("Enter a URL first.");
+    showErr("");
     $("#pickInfo").replaceChildren(h("span", { class: "spinner" }), " Looking for pages…");
     try {
       const r = await api("/api/discover", { method: "POST", body: { url, use_sitemap: true, limit: 300 } });
+      if (!here()) return;
       state.selected = new Set();
       const list = h("div", { class: "card flat", style: "max-height:260px;overflow:auto;padding:10px 14px" },
         ...r.pages.map((p) => h("label", { class: "check small", style: "padding:3px 0" },
@@ -185,7 +246,7 @@ async function viewHome() {
           h("span", { class: "trunc", text: p.url }), h("span", { class: "pill", text: p.allowed ? p.source : "robots.txt blocks" }))));
       $("#pickList").replaceChildren(list);
       $("#pickInfo").textContent = `${r.pages.length} pages found${r.sitemap_found ? " (sitemap + links)" : " (links on the page)"}. Tick pages to scrape exactly those; leave all unticked to crawl normally.`;
-    } catch (e) { $("#pickInfo").textContent = ""; showErr(e.message); }
+    } catch (e) { if (here()) { $("#pickInfo").textContent = ""; showErr(e.message); } }
   }
   function showErr(m) { err.textContent = m; err.classList.toggle("hidden", !m); }
 
@@ -195,6 +256,7 @@ async function viewHome() {
     let mode = state.mode;
     if (state.selected && state.selected.size) { urls = [...state.selected]; mode = "single"; }
     if (!urls.length) return showErr("Paste a URL to scrape.");
+    if (urls.length > 50) return showErr(`That's ${urls.length} URLs; one project can hold up to 50.`);
     const bad = urls.find((u) => !/^(https?:\/\/)?[^\s/$.?#]+\.[^\s]+$|^(https?:\/\/)?localhost(:\d+)?(\/|$)/i.test(u));
     if (bad) return showErr(`“${bad}” doesn't look like a web address.`);
     const list = (id) => $(id).value.split(",").map((s) => s.trim()).filter(Boolean);
@@ -205,15 +267,16 @@ async function viewHome() {
     const body = {
       urls, mode, render: state.render,
       crawl: { max_pages: +$("#c_pages").value || 10, max_depth: +$("#c_depth").value || 0, delay_seconds: +$("#c_delay").value || 0,
-               include_patterns: list("#c_inc"), exclude_patterns: list("#c_exc"), next_page_selector: $("#c_next").value.trim() || null,
+               include_patterns: list("#c_inc"), exclude_patterns: list("#c_exc"), next_page_selector: $("#c_next").value.trim() || ($("#c_auto").checked ? "auto" : null),
                same_domain: $("#c_same").checked, use_sitemap: $("#c_sitemap").checked, respect_robots: $("#c_robots").checked },
       data_extraction: fields.length ? { item_selector: $("#d_item").value.trim() || null, fields } : null,
     };
     go.disabled = true; go.replaceChildren(h("span", { class: "spinner" }), CONFIG?.deployment?.job_mode === "inline" ? "Scraping… (up to a few minutes)" : "Starting");
     try {
       const r = await api("/api/projects", { method: "POST", body });
-      location.hash = `#/p/${r.project_id}`;
-    } catch (e2) { showErr(e2.message); go.disabled = false; go.textContent = "Scrape"; }
+      if (here()) location.hash = `#/p/${r.project_id}`;
+      else toast("Your scrape is ready in History.");
+    } catch (e2) { if (!here()) return toast(e2.message, true); showErr(e2.message); go.disabled = false; go.textContent = "Scrape"; }
   } },
     h("div", { class: "main" }, urlInput, multiInput, go), err, opts);
 
@@ -243,6 +306,10 @@ async function viewHome() {
       useCase("Docs to slides", "Convert documentation pages into a deck or a single PDF handbook."))));
   setTimeout(() => urlInput.focus(), 50);
 
+  if (CONFIG?.access.mode === "private") {
+    const days = CONFIG.access.retention_days;
+    recent.before(h("p", { class: "small muted", style: "margin:-6px 0 12px", text: "Only this browser can see your projects." + (days ? ` They are deleted after ${days} days.` : "") }));
+  }
   try {
     const projects = await api("/api/projects?limit=6");
     recent.replaceChildren(...(projects.length ? projects.map(projectCard) :
@@ -274,9 +341,12 @@ const STAGES = [["connecting", "Connecting to website"], ["fetching", "Fetching 
                 ["structuring", "Structuring information"], ["preparing", "Preparing output"]];
 
 async function viewProject(pid) {
+  const here = stillHere();
   let p = await api(`/api/projects/${pid}`);
+  if (!here()) return;
   let tab = "content", pageIdx = 0, docCache = {};
   const render = async () => {
+    if (!here()) return;
     const running = ["queued", "running"].includes(p.status);
     app.replaceChildren(h("div", { class: "fade-in" }, header(), running ? progressCard() : body()));
     if (!running && p.pages.length && tab === "content") loadDoc();
@@ -292,7 +362,7 @@ async function viewProject(pid) {
         title,
         h("a", { class: "small trunc", style: "display:block;margin-top:4px", href: safeHref(p.source_url), target: "_blank", rel: "noopener noreferrer", text: p.source_url })),
       h("div", { class: "row wrap" },
-        p.pages.length ? h("button", { class: "btn", text: "Copy text", onclick: async () => copyText(await api(`/api/projects/${pid}/text`)) }) : null,
+        p.pages.length ? h("button", { class: "btn", text: "Copy text", onclick: async () => { try { copyText(await api(`/api/projects/${pid}/text`)); } catch (e) { toast(e.message, true); } } }) : null,
         !["queued", "running"].includes(p.status) ? h("button", { class: "btn", text: "Re-scrape", onclick: async () => {
           try { await api(`/api/projects/${pid}/rescrape`, { method: "POST" }); p = await api(`/api/projects/${pid}`); docCache = {}; render(); poll(); }
           catch (e) { toast(e.message, true); } } }) : null,
@@ -310,7 +380,7 @@ async function viewProject(pid) {
       p.pages.length ? h("p", { class: "small", text: `${p.pages.length} page(s) extracted so far` }) : null,
       j.errors?.length ? h("div", { class: "alert warn small", style: "margin-top:12px" }, `${j.errors.length} page(s) skipped`,
         h("ul", {}, ...j.errors.slice(-4).map((e) => h("li", {}, h("span", { class: "mono", text: e.url }), " — ", e.error)))) : null,
-      h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", text: "Cancel", onclick: () => api(`/api/projects/${pid}/cancel`, { method: "POST" }).then(() => toast("Cancelling…")) })));
+      h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", text: "Cancel", onclick: (e) => { e.target.disabled = true; api(`/api/projects/${pid}/cancel`, { method: "POST" }).then(() => toast("Cancelling…"), (x) => toast(x.message, true)); } })));
   }
   function body() {
     const j = p.job || {};
@@ -325,15 +395,20 @@ async function viewProject(pid) {
     }
     const t = p.totals;
     const first = p.pages[0];
-    const tabs = h("div", { class: "tabs", role: "tablist" }, ...[["content", "Extracted content"], ["pages", `Pages (${p.pages.length})`], ["outputs", `Outputs (${p.outputs.length})`], ["data", "Metadata & links"]]
+    const items = p.pages.reduce((n, pg) => n + (pg.records || 0), 0);
+    const tabs = h("div", { class: "tabs", role: "tablist" }, ...[["content", "Extracted content"], ...(items ? [["items", `Items (${fmtNum(items)})`]] : []), ["pages", `Pages (${p.pages.length})`], ["outputs", `Outputs (${p.outputs.length})`], ["data", "Metadata & links"]]
       .map(([k, l]) => h("button", { role: "tab", class: tab === k ? "on" : "", "aria-selected": String(tab === k), text: l, onclick: () => { tab = k; render(); } })));
     let pane;
     if (tab === "content") pane = h("div", { id: "docPane" }, h("div", { class: "skeleton", style: "height:300px" }));
+    else if (tab === "items") { pane = h("div", { id: "docPane" }, h("div", { class: "skeleton", style: "height:300px" })); setTimeout(loadItems, 0); }
     else if (tab === "pages") pane = pagesPane();
     else if (tab === "outputs") pane = outputsPane();
     else pane = h("div", { id: "docPane" });
     if (tab === "data") setTimeout(loadMeta, 0);
+    const early = (j.detail || "").match(/Stopped .*/)?.[0];
     return h("div", {},
+      j.status === "failed" ? h("div", { class: "alert bad small", style: "margin-bottom:16px" }, h("b", { text: "The last scrape didn't finish. " }), `${j.error_message || ""} You are seeing the pages saved before.`) : null,
+      early ? h("div", { class: "alert info small", style: "margin-bottom:16px", text: early }) : null,
       j.errors?.length ? h("div", { class: "alert warn small", style: "margin-bottom:16px" }, `${j.errors.length} page(s) were skipped.`,
         h("ul", {}, ...j.errors.slice(0, 5).map((e) => h("li", {}, h("span", { class: "mono", text: e.url }), " — ", e.error)))) : null,
       h("div", { class: "cta" },
@@ -372,14 +447,37 @@ async function viewProject(pid) {
     if (!docCache[pg.id]) docCache[pg.id] = (await api(`/api/projects/${pid}/pages/${pg.id}`)).document;
     return docCache[pg.id];
   }
+  function pagePicker(reload) {
+    return p.pages.length > 1 ? h("select", { style: "max-width:420px;margin-bottom:14px", "aria-label": "Page", onchange: (e) => { pageIdx = +e.target.value; reload(); } },
+      ...p.pages.map((pg, i) => h("option", { value: i, selected: i === pageIdx, text: `${i + 1}. ${pg.title}` }))) : null;
+  }
+  async function loadItems() {
+    if (!p.pages[pageIdx].records) pageIdx = Math.max(0, p.pages.findIndex((pg) => pg.records));
+    const pane = $("#docPane");
+    try {
+      const r = (await getDoc(pageIdx)).records;
+      if (!here() || tab !== "items") return;
+      pane.replaceChildren(h("div", {}, h("div", { class: "row wrap" }, pagePicker(loadItems), h("span", { class: "spacer" }),
+        ...["csv", "xlsx"].map((f) => h("button", { class: "btn small", text: `Download all as ${f.toUpperCase()}`, onclick: (e) => quickExport(f, e.target) }))),
+        h("p", { class: "small muted", style: "margin:4px 0 10px", text: r ? `This page repeats ${fmtNum(r.rows.length)} similar items. Distill turned them into rows without any setup.` : "No repeating items were found on this page." }),
+        r ? dataTable(r.columns, r.rows.slice(0, 200).map((row) => r.columns.map((c) => cellText(row[c])))) : null,
+        r && r.rows.length > 200 ? h("p", { class: "tiny muted", text: `Showing 200 of ${fmtNum(r.rows.length)}. The download has everything.` }) : null));
+    } catch (e) { if (here()) pane.replaceChildren(h("div", { class: "alert bad", text: e.message })); }
+  }
+  async function quickExport(format, btn) {
+    btn.disabled = true;
+    try {
+      const [o] = await api(`/api/projects/${pid}/outputs`, { method: "POST", body: { items: [{ kind: "convert", format }], options: { sheet_source: "records" } } });
+      if (here()) location.hash = `#/o/${o.id}`;
+    } catch (e) { toast(e.message, true); btn.disabled = false; }
+  }
   async function loadDoc() {
     const pane = $("#docPane");
     if (!pane) return;
     try {
       const d = await getDoc(pageIdx);
-      const picker = p.pages.length > 1 ? h("select", { style: "max-width:420px;margin-bottom:14px", "aria-label": "Page", onchange: (e) => { pageIdx = +e.target.value; loadDoc(); } },
-        ...p.pages.map((pg, i) => h("option", { value: i, selected: i === pageIdx, text: `${i + 1}. ${pg.title}` }))) : null;
-      pane.replaceChildren(h("div", {}, h("div", { class: "row wrap" }, picker, h("span", { class: "spacer" }),
+      if (!here() || tab !== "content") return;
+      pane.replaceChildren(h("div", {}, h("div", { class: "row wrap" }, pagePicker(loadDoc), h("span", { class: "spacer" }),
         h("button", { class: "btn small", text: "Copy page text", onclick: () => copyText(docText(d)) })),
         d.warnings?.length ? h("div", { class: "alert warn small", text: d.warnings.join(" ") }) : null,
         renderDoc(d)));
@@ -387,7 +485,9 @@ async function viewProject(pid) {
   }
   async function loadMeta() {
     const pane = $("#docPane");
-    const d = await getDoc(pageIdx);
+    let d;
+    try { d = await getDoc(pageIdx); } catch (e) { if (here()) pane.replaceChildren(h("div", { class: "alert bad", text: e.message })); return; }
+    if (!here() || tab !== "data") return;
     pane.replaceChildren(h("div", { class: "stack" },
       h("h3", { text: "Metadata" }),
       h("dl", { class: "kv" }, kv("Language", d.language), kv("Site name", d.site_name), kv("Canonical", d.metadata.canonical_url),
@@ -405,8 +505,14 @@ async function viewProject(pid) {
     if (pollId) return;
     pollId = every(1000, async () => {
       try {
-        p = await api(`/api/projects/${pid}`);
-        if (!["queued", "running"].includes(p.status)) { clearInterval(pollId); pollId = null; toast(p.pages.length ? "Scrape complete" : "Scrape failed", !p.pages.length); }
+        const fresh = await api(`/api/projects/${pid}`);
+        if (!here()) return;
+        p = fresh;
+        if (!["queued", "running"].includes(p.status)) {
+          stopTimer(pollId); pollId = null; docCache = {}; pageIdx = 0;
+          const st = p.job?.status;
+          toast(st === "done" ? "Scrape complete" : st === "cancelled" ? "Scrape cancelled" : "Scrape failed", st === "failed");
+        }
         render();
       } catch { /* transient */ }
     });
@@ -415,9 +521,12 @@ async function viewProject(pid) {
   if (["queued", "running"].includes(p.status)) poll();
 }
 const stat = (v, l) => h("div", { class: "stat" }, h("b", { text: v }), h("span", { text: l }));
+/* Documents stored by earlier versions keep Markdown in list items. */
+const plainItem = (b, x) => (b.md ? x : x.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*/g, ""));
 const kv = (k, v) => (v ? [h("dt", { text: k }), h("dd", { title: String(v), text: String(v) })] : null);
 function docText(d) {
-  return d.content.map((b) => b.type === "list" ? b.items.map((x) => "- " + x).join("\n") : b.type === "table" ? d.tables[b.table].rows.map((r) => r.join("\t")).join("\n") : b.text || "").filter(Boolean).join("\n\n");
+  return d.content.map((b) => b.type === "list" ? b.items.map((x, i) => "  ".repeat(b.levels?.[i] || 0) + "- " + plainItem(b, x)).join("\n")
+    : b.type === "table" ? [d.tables[b.table].headers, ...d.tables[b.table].rows].map((r) => r.join("\t")).join("\n") : b.text || "").filter(Boolean).join("\n\n");
 }
 function dataTable(headers, rows) {
   return h("div", { class: "dtable" }, h("table", {}, h("thead", {}, h("tr", {}, ...headers.map((x) => h("th", { text: x })))),
@@ -433,10 +542,15 @@ function renderDoc(d) {
       if (!skipped && b.level === 1 && b.text.trim() === d.title.trim()) { skipped = true; continue; }
       out.append(h("h" + Math.min(6, Math.max(2, b.level)), { text: b.text }));
     } else if (b.type === "paragraph") out.append(h("p", { text: b.text }));
-    else if (b.type === "list") out.append(h(b.ordered ? "ol" : "ul", {}, ...b.items.map((i) => h("li", { text: i.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*/g, "") }))));
+    else if (b.type === "list") out.append(h(b.ordered ? "ol" : "ul", {}, ...b.items.map((x, i) => {
+      const li = h("li", { text: plainItem(b, x), style: b.levels?.[i] ? `margin-left:${b.levels[i] * 22}px` : null });
+      if (b.numbers) { if (b.numbers[i] == null) li.style.listStyleType = "circle"; else { li.value = b.numbers[i]; li.style.listStyleType = "decimal"; } }
+      return li;
+    })));
     else if (b.type === "quote") out.append(h("blockquote", { text: b.text }));
     else if (b.type === "code") out.append(h("pre", {}, h("code", { text: b.text })));
-    else if (b.type === "table") { const t = d.tables[b.table]; out.append(dataTable(t.headers, t.rows.slice(0, 300))); }
+    else if (b.type === "table") { const t = d.tables[b.table]; out.append(dataTable(t.headers, t.rows.slice(0, 300)));
+      if (t.rows.length > 300) out.append(h("p", { class: "tiny muted", text: `Showing 300 of ${fmtNum(t.rows.length)} rows. Exports have more.` })); }
     else if (b.type === "image" && safeHref(b.src)) out.append(h("img", { src: b.src, alt: b.alt || "", loading: "lazy", referrerpolicy: "no-referrer" }));
   }
   if (!d.content.length) out.append(h("p", { class: "muted", text: "No main content blocks were found on this page." }));
@@ -467,7 +581,9 @@ function outputRow(o) {
 
 // -------------------------------------------------------------- configure
 async function viewConfigure(pid) {
+  const here = stillHere();
   const p = await api(`/api/projects/${pid}`);
+  if (!here()) return;
   if (!p.pages.length) { location.hash = `#/p/${pid}`; return; }
   const sel = new Map();   // key -> {kind, format}
   const aiOK = CONFIG?.ai?.configured;
@@ -497,7 +613,7 @@ async function viewConfigure(pid) {
     detail: select(["brief", "standard", "comprehensive"], "standard"),
     images: h("input", { type: "checkbox", checked: true }), tables: h("input", { type: "checkbox", checked: true }),
     sources: h("input", { type: "checkbox", checked: true }), toc: h("input", { type: "checkbox" }),
-    sheet: select([["auto", "Automatic (best available)"], ["tables", "Tables on the page"], ["rows", "Precise-mode records"], ["content", "All content blocks"], ["links", "Links"]]),
+    sheet: select([["auto", "Automatic (best available)"], ["records", "Repeating items (products, posts, results…)"], ["tables", "Tables on the page"], ["rows", "Precise-mode records"], ["content", "All content blocks"], ["links", "Links"]]),
     columns: h("input", { type: "text", placeholder: "e.g. title, price (blank = all)" }),
     normalize: h("input", { type: "checkbox", checked: true }), combine: h("input", { type: "checkbox", checked: true }),
     slides: h("input", { type: "number", min: 3, max: 40, value: 10 }), theme: select(["light", "dark"]),
@@ -536,7 +652,7 @@ async function viewConfigure(pid) {
         h("p", { class: "tiny muted", style: "margin:10px 0 0", text: "AI outputs cite their sources inline, separate facts from interpretation, and are checked for numbers that don't appear in the source." })) : null,
       sheet ? h("div", { class: "custom-panel" }, h("h4", { text: "Spreadsheet" }),
         h("div", { class: "fields" }, fld("What to extract", F.sheet), fld("Columns to include", F.columns, "optional")),
-        h("div", { class: "row wrap", style: "gap:18px;margin-top:12px" }, chkEl(F.normalize, "Normalize tables (clean headers, numbers, remove duplicates)"), chkEl(F.combine, "Combine matching tables across pages"))) : null,
+        h("div", { class: "row wrap", style: "gap:18px;margin-top:12px" }, chkEl(F.normalize, "Clean up (simple column names, real numbers, no repeated tables)"), chkEl(F.combine, "Combine matching tables across pages"))) : null,
       pptx ? h("div", { class: "custom-panel" }, h("h4", { text: "Presentation" }),
         h("div", { class: "fields" }, fld("Number of slides", F.slides), fld("Theme", F.theme)),
         h("div", { class: "row wrap", style: "gap:18px;margin-top:12px" }, chkEl(F.charts, "Add charts for numeric tables"), chkEl(F.images, "Include images"))) : null].filter(Boolean));
@@ -560,6 +676,7 @@ async function viewConfigure(pid) {
     genBtn.disabled = true; genBtn.replaceChildren(h("span", { class: "spinner" }), CONFIG?.deployment?.job_mode === "inline" ? "Generating…" : "Starting");
     try {
       const outs = await api(`/api/projects/${pid}/outputs`, { method: "POST", body: { items, options } });
+      if (!here()) return toast("Your files are ready in History.");
       location.hash = outs.length === 1 ? `#/o/${outs[0].id}` : `#/history?project=${pid}`;
       if (outs.length > 1) sessionStorage.setItem("justGenerated", JSON.stringify(outs.map((o) => o.id)));
     } catch (e) { toast(e.message, true); genBtn.disabled = false; genBtn.textContent = "Generate"; }
@@ -584,12 +701,15 @@ const chkEl = (input, label) => h("label", { class: "check" }, input, label);
 
 // --------------------------------------------------------------------- output
 async function viewOutput(oid) {
+  const here = stillHere();
   let o = await api(`/api/outputs/${oid}`);
   const project = await api(`/api/projects/${o.project_id}`);
+  if (!here()) return;
   let tab = "preview", dirty = false, frameKey = Date.now();
+  leaveCheck = (silent) => !dirty || (silent ? false : confirm("Discard unsaved edits?"));
 
-  async function refresh() { o = await api(`/api/outputs/${oid}`); render(); }
   function render() {
+    if (!here()) return;
     const running = ["queued", "running"].includes(o.status);
     const isData = !o.editable;
     const tabs = [["preview", "Preview"], ...(o.editable ? [["edit", "Edit"]] : []), ["compare", "Compare with source"]];
@@ -612,7 +732,7 @@ async function viewOutput(oid) {
       const saveBtn = h("button", { class: "btn primary", disabled: true, text: "Save & rebuild file" });
       saveBtn.onclick = async () => {
         saveBtn.disabled = true; saveBtn.textContent = "Saving…";
-        try { o = await api(`/api/outputs/${oid}`, { method: "PUT", body: { content: ta.value } }); dirty = false; frameKey = Date.now(); toast("Saved. The download now includes your edits."); tab = "preview"; render(); }
+        try { const text = ta.value; o = await api(`/api/outputs/${oid}`, { method: "PUT", body: { content: text } }); if (ta.value !== text) { saveBtn.disabled = false; saveBtn.textContent = "Save & rebuild file"; return toast("Saved. Your latest changes aren't yet."); } dirty = false; frameKey = Date.now(); toast("Saved. The download now includes your edits."); tab = "preview"; render(); }
         catch (e) { toast(e.message, true); saveBtn.disabled = false; saveBtn.textContent = "Save & rebuild file"; }
       };
       main = h("div", { class: "stack" }, h("div", { class: "row" }, h("span", { class: "small muted", text: "Markdown. Headings, lists, tables and links carry over to every format." }), h("span", { class: "spacer" }), saveBtn), ta);
@@ -652,7 +772,8 @@ async function viewOutput(oid) {
         t.rows.length > 500 ? h("p", { class: "tiny muted", text: `Showing 500 of ${t.rows.length} rows.` }) : null);
     }
     if (fmt === "csv" || fmt === "xlsx") {
-      const sheets = (o.content || "").split(/^## /m).filter(Boolean);
+      // sheet names stand on their own line after an empty one; a "## " inside a cell doesn't
+      const sheets = ("\n" + (o.content || "")).split(/(?:^|\r?\n)\r?\n## /).map((x) => x.replace(/^\s*## /, "")).filter((x) => x.trim());
       const parse = (txt) => { const rows = []; let row = [], cur = "", q = false;
         for (let i = 0; i < txt.length; i++) { const c = txt[i];
           if (q) { if (c === '"' && txt[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
@@ -668,7 +789,7 @@ async function viewOutput(oid) {
   function side(running) {
     const docFmts = [["markdown", "Markdown"], ["pdf", "PDF"], ["docx", "DOCX"], ["html", "HTML"], ["txt", "TXT"], ["pptx", "PPTX"]].filter(([f]) => f !== o.file_format);
     const fmtSel = select(docFmts);
-    const sections = (o.content || "").split("\n").filter((l) => l.startsWith("## ") && !/^## (Sources|Contents)$/.test(l)).map((l) => l.slice(3).trim());
+    const sections = o.kind === "ai" ? (o.content || "").split("\n").filter((l) => l.startsWith("## ") && !/^## (Sources|Contents)$/.test(l)).map((l) => l.slice(3).trim()) : [];
     const secSel = select(sections.map((s) => [s, s]));
     const instr = h("textarea", { rows: 3, placeholder: "Optional: what should change?" });
     return h("div", { class: "side" },
@@ -692,6 +813,8 @@ async function viewOutput(oid) {
             confirm: "Delete", danger: true, onConfirm: async () => { await api(`/api/outputs/${oid}`, { method: "DELETE" }); location.hash = `#/p/${project.id}`; } }) }))));
   }
   async function regen(section = null, instructions = null) {
+    if (dirty && !confirm("Discard unsaved edits?")) return;
+    dirty = false; tab = "preview";
     try { o = await api(`/api/outputs/${oid}/regenerate`, { method: "POST", body: { section, instructions } }); render(); pollIt(); }
     catch (e) { toast(e.message, true); }
   }
@@ -699,9 +822,13 @@ async function viewOutput(oid) {
   function pollIt() {
     if (pid) return;
     pid = every(1200, async () => {
-      try { o = await api(`/api/outputs/${oid}`); } catch { return; }
-      if (!["queued", "running"].includes(o.status)) { clearInterval(pid); pid = null; frameKey = Date.now(); render(); }
-      else render();
+      let fresh;
+      try { fresh = await api(`/api/outputs/${oid}`); } catch { return; }
+      if (!here()) return;
+      const changed = fresh.status !== o.status || fresh.stage !== o.stage;
+      o = fresh;
+      if (!["queued", "running"].includes(o.status)) { stopTimer(pid); pid = null; frameKey = Date.now(); render(); }
+      else if (changed) render();
     });
   }
   render();
@@ -782,23 +909,38 @@ function stepCard(m, running) {
 }
 
 async function viewChat(cid) {
+  const here = stillHere();
   const aiOK = CONFIG?.ai?.configured;
+  const demo = ["localhost", "127.0.0.1"].includes(location.hostname);      // the bundled demo site only exists on a local install
   let chat = cid ? await api(`/api/chats/${cid}`) : null;
   let chats = await api("/api/chats").catch(() => []);
+  if (!here()) return;
   const thread = h("div", { class: "thread", "aria-live": "polite" });
   const input = h("textarea", { rows: 2, placeholder: aiOK ? "Paste a URL and say what you want, e.g. “https://books.toscrape.com: every book's title, price and rating from the first 3 pages”" : "Add an AI API key in .env to use the assistant", disabled: !aiOK, "aria-label": "Message" });
   const send = h("button", { class: "btn primary", text: "Send", disabled: !aiOK });
-  let pollId = null;
+  const stop = h("button", { class: "btn hidden", text: "Stop", onclick: async () => {
+    stop.disabled = true;
+    try { const c = await api(`/api/chats/${chat.id}/stop`, { method: "POST" }); if (here()) { chat = c; draw(); } }
+    catch (e) { toast(e.message, true); }
+    stop.disabled = false;
+  } });
+  let pollId = null, lastDrawn = "";
 
   const examples = [
-    ["Product list (demo)", "http://localhost:8765/catalogue/page-1.html: get every book's title, price and availability from all pages"],
-    ["Article facts (demo)", "http://localhost:8765/blog/how-we-pick-books.html: extract the scoring criteria with their weights"],
-    ["Report data (demo)", "http://localhost:8765/reports/sales-2026.html: monthly units and revenue as a table"],
-    ["Real site", "https://books.toscrape.com: title, price and star rating of every book on the first 2 pages"],
+    ...(demo ? [
+      ["Product list (demo)", "http://localhost:8765/catalogue/page-1.html: get every book's title, price and availability from all pages"],
+      ["Article facts (demo)", "http://localhost:8765/blog/how-we-pick-books.html: extract the scoring criteria with their weights"],
+      ["Report data (demo)", "http://localhost:8765/reports/sales-2026.html: monthly units and revenue as a table"]] : []),
+    ["Product list", "https://books.toscrape.com: title, price and star rating of every book on the first 2 pages"],
+    ...(demo ? [] : [
+      ["Quotes", "https://quotes.toscrape.com: every quote with its author and tags from the first 3 pages"],
+      ["Table on a page", "https://en.wikipedia.org/wiki/List_of_highest-grossing_films: rank, title, gross and year of the first 20 films"]]),
   ];
 
   function draw() {
-    const running = chat?.status === "running";
+    const running = chat && chat.status !== "idle";
+    const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 160 || !lastDrawn;
+    lastDrawn = JSON.stringify(chat);
     thread.replaceChildren();
     if (!chat) {
       thread.append(h("div", { class: "chat-empty" },
@@ -817,7 +959,8 @@ async function viewChat(cid) {
       if (running) thread.append(h("div", { class: "msg ai" }, h("div", { class: "step live" }, h("span", { class: "spinner" }), h("span", { text: chat.status_detail || "Working…" }))));
     }
     input.disabled = !aiOK || running; send.disabled = !aiOK || running;
-    requestAnimationFrame(() => thread.lastElementChild?.scrollIntoView({ block: "end" }));
+    send.classList.toggle("hidden", !!(running && chat.id)); stop.classList.toggle("hidden", !(running && chat.id));
+    if (atEnd) requestAnimationFrame(() => thread.lastElementChild?.scrollIntoView({ block: "end" }));   // don't pull the reader down
   }
 
   async function submit() {
@@ -832,12 +975,14 @@ async function viewChat(cid) {
     try {
       const res = isNew ? await api("/api/chats", { method: "POST", body: { message: text } })
                         : await api(`/api/chats/${before.id}/messages`, { method: "POST", body: { message: text } });
+      if (!here()) return;
       chat = res;
-      if (isNew) { history.replaceState(null, "", `#/chat/${chat.id}`); chats.unshift(chat); drawSide(); }
+      if (isNew) { history.replaceState(null, "", `#/chat/${chat.id}`); shownHash = location.hash; chats.unshift(chat); drawSide(); }
       draw();
-      if (chat.status === "running") poll();
+      if (chat.status !== "idle") poll();
     } catch (e) {
-      toast(e.message, true); chat = before; input.value = text; draw();
+      toast(e.message, true);
+      if (here()) { chat = before; draw(); input.value = text; }
     }
   }
   send.onclick = submit;
@@ -846,9 +991,12 @@ async function viewChat(cid) {
   function poll() {
     if (pollId) return;
     pollId = every(1000, async () => {
-      try { chat = await api(`/api/chats/${chat.id}`); } catch { return; }
-      draw();
-      if (chat.status !== "running") { clearInterval(pollId); pollId = null; input.focus(); }
+      let fresh;
+      try { fresh = await api(`/api/chats/${chat.id}`); } catch { return; }
+      if (!here()) return;
+      chat = fresh;
+      if (JSON.stringify(chat) !== lastDrawn) draw();
+      if (chat.status === "idle") { stopTimer(pollId); pollId = null; input.focus(); }
     });
   }
 
@@ -859,28 +1007,30 @@ async function viewChat(cid) {
       ...(chats.length ? chats.map((c) => h("div", { class: "chat-link" + (chat && c.id === chat.id ? " on" : "") },
         h("a", { href: `#/chat/${c.id}`, class: "trunc", text: c.title }),
         h("button", { class: "icon-x", title: "Delete chat", "aria-label": "Delete chat", text: "×", onclick: async () => {
-          await api(`/api/chats/${c.id}`, { method: "DELETE" }); chats = chats.filter((x) => x.id !== c.id);
+          try { await api(`/api/chats/${c.id}`, { method: "DELETE" }); } catch (e) { return toast(e.message, true); }
+          chats = chats.filter((x) => x.id !== c.id);
           if (chat && chat.id === c.id) location.hash = "#/chat"; else drawSide(); } })))
         : [h("p", { class: "tiny muted", text: "No chats yet." })]));
   }
   drawSide();
   app.replaceChildren(h("div", { class: "chat-layout fade-in" }, side,
     h("section", { class: "chat-main" }, thread,
-      h("div", { class: "composer" }, input, send),
+      h("div", { class: "composer" }, input, send, stop),
       h("p", { class: "tiny faint", style: "text-align:center;margin:6px 0 0", text: "The assistant only visits sites you type, never bypasses logins or CAPTCHAs, and flags values it couldn't find on the page." }))));
   draw();
-  if (chat?.status === "running") poll();
+  if (chat && chat.status !== "idle") poll();
   setTimeout(() => input.focus(), 50);
 }
 
 // -------------------------------------------------------------------- history
 async function viewHistory() {
+  const here = stillHere();
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const onlyProject = params.get("project");
   const just = JSON.parse(sessionStorage.getItem("justGenerated") || "[]");
+  let [projects, outputs] = await Promise.all([api("/api/projects?limit=500"), api("/api/outputs?limit=500")]);
+  if (!here()) return;
   sessionStorage.removeItem("justGenerated");
-  let projects = await api("/api/projects?limit=500");
-  let outputs = await api("/api/outputs?limit=500");
   let q = "", tab = onlyProject ? "outputs" : "projects";
   const list = h("div");
   const search = h("input", { type: "search", placeholder: "Search projects and files", "aria-label": "Search", oninput: (e) => { q = e.target.value.toLowerCase(); draw(); } });
@@ -915,7 +1065,8 @@ async function viewHistory() {
   draw();
   if (just.length) {
     every(1500, async () => {
-      outputs = await api("/api/outputs?limit=500");
+      try { outputs = await api("/api/outputs?limit=500"); } catch { return; }
+      if (!here()) return;
       draw();
       if (!outputs.some((o) => just.includes(o.id) && ["queued", "running"].includes(o.status))) clearTimers();
     });
@@ -933,19 +1084,22 @@ async function viewHistory() {
     try { localStorage.setItem("theme", next); } catch { /* storage unavailable */ }
   };
 })();
+function drawTopbar() {
+  const pill = $("#aiPill");
+  pill.className = "pill " + (CONFIG.ai.configured ? "ok" : "");
+  pill.replaceChildren(h("span", { class: "dot" }), CONFIG.ai.configured ? `AI: ${CONFIG.ai.provider}` : "AI off");
+  pill.title = CONFIG.ai.configured ? `Model: ${CONFIG.ai.model}` : "Add an API key in .env to enable AI outputs";
+  $("#signOut").classList.toggle("hidden", !(CONFIG.access.mode === "password" && CONFIG.access.signed_in));
+  $(".deploy-banner")?.remove();
+  const dep = CONFIG.deployment || {};
+  const msgs = [...(dep.problems || []).map((t) => ["bad", t]), ...[...(dep.warnings || []), ...(CONFIG.ai.notes || [])].map((t) => ["warn", t])];
+  if (msgs.length) {
+    $(".topbar").after(h("div", { class: "deploy-banner" },
+      ...msgs.map(([cls, t]) => h("div", { class: "alert " + cls + " small", role: "alert" }, h("b", { text: cls === "bad" ? "Setup needed: " : "Note: " }), t))));
+  }
+}
 (async function boot() {
-  try {
-    CONFIG = await api("/api/config");
-    const pill = $("#aiPill");
-    pill.className = "pill " + (CONFIG.ai.configured ? "ok" : "");
-    pill.replaceChildren(h("span", { class: "dot" }), CONFIG.ai.configured ? `AI: ${CONFIG.ai.provider}` : "AI off");
-    pill.title = CONFIG.ai.configured ? `Model: ${CONFIG.ai.model}` : "Add an API key in .env to enable AI outputs";
-    const dep = CONFIG.deployment || {};
-    const msgs = [...(dep.problems || []).map((t) => ["bad", t]), ...(dep.warnings || []).map((t) => ["warn", t])];
-    if (msgs.length) {
-      document.querySelector(".topbar").after(h("div", { class: "deploy-banner" },
-        ...msgs.map(([cls, t]) => h("div", { class: "alert " + cls + " small", role: "alert" }, h("b", { text: cls === "bad" ? "Setup needed: " : "Note: " }), t))));
-    }
-  } catch { /* shown per-view */ }
+  $("#signOut").onclick = async () => { await api("/api/logout", { method: "POST" }).catch(() => {}); CONFIG.access.signed_in = false; drawTopbar(); viewLogin(); };
+  try { CONFIG = await api("/api/config"); drawTopbar(); } catch { /* shown per-view */ }
   route();
 })();

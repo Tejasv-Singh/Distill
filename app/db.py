@@ -67,7 +67,9 @@ class ScrapedPage(Base):
     position: Mapped[int] = mapped_column(Integer, default=0)
     url: Mapped[str] = mapped_column(Text)
     title: Mapped[str] = mapped_column(Text, default="")
-    extracted_content: Mapped[dict] = mapped_column(JSON)   # the standard document (see scraping/document.py)
+    # The standard document (see scraping/extractor.py). Loaded only when asked for: it can be
+    # megabytes, and lists only need the summary in page_metadata.
+    extracted_content: Mapped[dict] = mapped_column(JSON, deferred=True)
     page_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
     project: Mapped[Project] = relationship(back_populates="pages")
 
@@ -91,12 +93,12 @@ class GeneratedOutput(Base):
     __tablename__ = "generated_outputs"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))          # convert | ai
+    kind: Mapped[str] = mapped_column(String(20))          # convert | ai | extract (assistant tables)
     format: Mapped[str] = mapped_column(String(40))        # file format (convert) or ai output type
     configuration: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
     stage: Mapped[str] = mapped_column(String(80), default="")
-    generated_content: Mapped[str | None] = mapped_column(Text, nullable=True)  # editable Markdown / text
+    generated_content: Mapped[str | None] = mapped_column(Text, nullable=True, deferred=True)  # editable Markdown / text
     title: Mapped[str] = mapped_column(Text, default="")
     file_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     warnings: Mapped[list] = mapped_column(JSON, default=list)
@@ -139,13 +141,14 @@ def _make_engine():  # noqa: ANN202
         # the bad variable, and the readiness guard answers every API call with that 503.
         return create_engine("sqlite://")
     if url.startswith("sqlite"):
-        eng = create_engine(url, connect_args={"check_same_thread": False}, pool_pre_ping=True)
+        eng = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30}, pool_pre_ping=True)
 
         @event.listens_for(eng, "connect")
         def _sqlite_pragmas(dbapi_conn, _):  # noqa: ANN001
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")     # safe with WAL, and much faster
             cur.close()
         return eng
     # prepare_threshold=None: psycopg 3 otherwise creates server-side prepared statements, which
@@ -164,6 +167,7 @@ engine = _make_engine()
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 LOCAL_USER_EMAIL = "local@distill"
+VISITOR_PREFIX = "visitor:"            # users.email of an anonymous browser's workspace (see access.py)
 _init_lock = threading.Lock()
 _initialized = False
 
@@ -227,6 +231,43 @@ def session() -> Iterator:
         s.close()
 
 
-def local_user_id() -> str:
+def update_row(model, row_id: str, **values) -> bool:  # noqa: ANN001
+    """Change one row with a single statement. False when it isn't there any more: people delete things
+    while jobs are working on them, also between reading a row and writing it back."""
     with session() as s:
-        return s.query(User).filter_by(email=LOCAL_USER_EMAIL).one().id
+        return s.query(model).filter(model.id == row_id).update(values, synchronize_session=False) > 0
+
+
+_user_ids: dict[str, str] = {}         # they never change, and every request needs one
+
+
+def user_id_for(email: str, create: bool = False) -> str | None:
+    """The workspace of a user, created on first use if asked to."""
+    if email in _user_ids:
+        return _user_ids[email]
+    found = _find_or_create_user(email, create)
+    if found:
+        if len(_user_ids) > 10_000:
+            _user_ids.clear()
+        _user_ids[email] = found
+    return found
+
+
+def _find_or_create_user(email: str, create: bool) -> str | None:
+    with session() as s:
+        found = s.query(User.id).filter_by(email=email).scalar()
+        if found or not create:
+            return found
+    try:
+        with session() as s:
+            u = User(email=email, name="Visitor" if email.startswith(VISITOR_PREFIX) else "Local user")
+            s.add(u)
+            s.flush()
+            return u.id
+    except IntegrityError:             # a parallel request was faster
+        with session() as s:
+            return s.query(User.id).filter_by(email=email).scalar()
+
+
+def local_user_id() -> str:
+    return user_id_for(LOCAL_USER_EMAIL, create=True)

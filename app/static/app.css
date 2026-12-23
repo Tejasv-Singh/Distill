@@ -213,6 +213,14 @@ pre.code-view{white-space:pre;overflow:auto;max-height:72vh;font:12.5px/1.5 var(
   .container{padding:20px 16px 80px} .topbar-inner{padding:10px 16px;gap:10px}
   .urlbox .main{flex-direction:column}
   .stages .st{font-size:0} .ws-head{flex-direction:column}
+  /* header: logo, links and buttons on one line; the AI state shrinks to its dot */
+  .topbar-inner{padding:10px 12px;gap:7px} .brand{font-size:0;gap:0} .topbar nav{gap:0} .topbar nav a{padding:6px 7px;font-size:13.5px}
+  #aiPill{font-size:0;gap:0;padding:7px} #signOut{padding:6px 8px;font-size:12.5px}
+  /* wide lists: keep the name, the state and the buttons */
+  .list th:nth-child(n+3):not(:last-child),.list td:nth-child(n+3):not(:last-child){display:none}
+  .list td:last-child .row{flex-direction:column;align-items:flex-end}
+  .list td,.list th{padding-left:6px;padding-right:6px}
+  .trunc{max-width:36vw} .out-list .trunc{max-width:none} .projects>*{min-width:0}
 }
 
 /* assistant */
@@ -249,3 +257,8 @@ pre.code-view{white-space:pre;overflow:auto;max-height:72vh;font:12.5px/1.5 var(
 @media (max-width:900px){.chat-layout{grid-template-columns:1fr;height:auto}.chat-side{display:none}.examples{grid-template-columns:1fr}.thread{min-height:50vh}}
 
 .deploy-banner{max-width:1120px;margin:12px auto 0;padding:0 24px;display:flex;flex-direction:column;gap:8px}
+
+/* sign-in */
+.login { max-width: 420px; margin: 12vh auto 0; display: grid; gap: 12px; }
+.login h1 { font-size: 24px; margin: 0; }
+.login p { margin: 0 0 4px; }

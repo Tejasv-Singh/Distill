@@ -37,12 +37,17 @@ def inline_runs(token) -> list[dict]:  # noqa: ANN001
     return runs
 
 
+def image_srcs(md: str) -> list[str]:
+    """Addresses of the images in a document, spelled the way the renderers will look them up."""
+    return list(dict.fromkeys(b["src"] for b in parse(md) if b["type"] == "image" and b["src"]))
+
+
 def runs_text(runs: list[dict]) -> str:
     return "".join(r.get("text", "") for r in runs if "image" not in r)
 
 
 def parse(md: str) -> list[dict]:
-    """Blocks: heading{level,runs} paragraph{runs} list{ordered,items:[{runs,level}]}
+    """Blocks: heading{level,runs} paragraph{runs} list{ordered,items:[{runs,level,number}]}
     table{headers,rows} (cells are text) code{text} quote{runs} image{src,alt} hr"""
     tokens = _md.parse(md)
     blocks: list[dict] = []
@@ -56,12 +61,13 @@ def parse(md: str) -> list[dict]:
             i += 3
             continue
         if t.type in ("bullet_list_open", "ordered_list_open"):
+            ordered = t.type == "ordered_list_open"
             if not list_stack:
-                blk = {"type": "list", "ordered": t.type == "ordered_list_open", "items": []}
+                blk = {"type": "list", "ordered": ordered, "items": []}
                 blocks.append(blk)
-                list_stack.append(blk)
             else:
-                list_stack.append(list_stack[-1])
+                blk = list_stack[-1]["blk"]
+            list_stack.append({"blk": blk, "next": int(t.attrs.get("start", 1)) if ordered else None})
             i += 1
             continue
         if t.type in ("bullet_list_close", "ordered_list_close"):
@@ -71,7 +77,10 @@ def parse(md: str) -> list[dict]:
         if t.type == "paragraph_open":
             runs = inline_runs(tokens[i + 1])
             if list_stack:
-                list_stack[-1]["items"].append({"runs": runs, "level": len(list_stack) - 1})
+                top = list_stack[-1]
+                top["blk"]["items"].append({"runs": runs, "level": len(list_stack) - 1, "number": top["next"]})
+                if top["next"] is not None:
+                    top["next"] += 1
             elif in_quote:
                 blocks.append({"type": "quote", "runs": runs})
             elif len(runs) == 1 and "image" in runs[0]:

@@ -20,11 +20,11 @@ def _load_dotenv() -> None:
 def _load_env_file(env: Path) -> None:
     if not env.exists():
         return
-    for line in env.read_text(encoding="utf-8").splitlines():
+    for line in env.read_text(encoding="utf-8-sig", errors="replace").splitlines():      # Notepad adds a byte-order mark
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        k, v = line.split("=", 1)
+        k, v = line.removeprefix("export ").split("=", 1)
         v = v.strip()
         if v[:1] in ('"', "'") and v[-1:] == v[:1]:
             v = v[1:-1]
@@ -57,6 +57,49 @@ def _list(name: str) -> list[str]:
 def _bool(name: str, default: bool) -> bool:
     v = os.getenv(name)
     return default if v is None or v.strip() == "" else v.strip().lower() in ("1", "true", "yes", "on")
+
+
+# ------------------------------------------------------------------------- AI
+# Models their provider has switched off, and the replacement it names. An old .env keeps working;
+# the app says what it did (Settings.ai_notes).
+RETIRED_MODELS = {
+    # https://developers.openai.com/api/docs/deprecations (shut down 11 December 2026)
+    "gpt-5": "gpt-6.2-sol", "gpt-5-2025-08-07": "gpt-6.2-sol",
+    "gpt-5-mini": "gpt-6.1-terra", "gpt-5-mini-2025-08-07": "gpt-6.1-terra",
+    "gpt-5-nano": "gpt-6-luna", "gpt-5-nano-2025-08-07": "gpt-6-luna",
+}
+_MODEL_NOTES: list[str] = []
+
+
+def _model(name: str, default: str) -> str:
+    v = (os.getenv(name) or "").strip()
+    if v in RETIRED_MODELS:
+        note = f"{name}={v}: that model was shut down by its provider, so {RETIRED_MODELS[v]} is used instead. Update {name} in your settings."
+        if note not in _MODEL_NOTES:
+            _MODEL_NOTES.append(note)
+        return RETIRED_MODELS[v]
+    return v or default
+
+
+def _key(name: str) -> str | None:
+    """An API key without the quotes and spaces that come along when it is pasted."""
+    return (os.getenv(name) or "").strip().strip("\"'").strip() or None
+
+
+KEY_SETTINGS = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
+_COMPANIES = {"anthropic": "Anthropic (Claude)", "gemini": "Google Gemini", "openai": "OpenAI"}
+_KEY_STARTS = {"sk-ant-": "anthropic", "AIza": "gemini", "sk-proj-": "openai"}
+
+
+def _ai_provider() -> str:
+    """AI_PROVIDER, or simply the provider whose key is there when it isn't set."""
+    chosen = (os.getenv("AI_PROVIDER") or "").strip().lower()
+    chosen = {"google": "gemini", "claude": "anthropic", "gpt": "openai"}.get(chosen, chosen)
+    keys = {"anthropic": _key("ANTHROPIC_API_KEY"), "gemini": _key("GEMINI_API_KEY") or _key("GOOGLE_API_KEY"),
+            "openai": _key("OPENAI_API_KEY")}
+    if chosen in keys:
+        return chosen
+    return next((name for name, key in keys.items() if key), "anthropic")
 
 
 # ---------------------------------------------------------------- environment
@@ -175,6 +218,9 @@ class Settings:
     # "inline" finishes them inside the request (serverless, where the instance may be frozen
     # as soon as a response is sent)
     job_mode: str = (os.getenv("JOB_MODE") or ("inline" if SERVERLESS else "background")).lower()
+    # A crawl stops by itself after this many seconds and keeps what it has (0 = no limit). On
+    # serverless that must happen before the platform kills the function and the results with it.
+    job_time_limit: float = _float("JOB_TIME_LIMIT", 240 if SERVERLESS else 0)
     # a job still "running" after this long is treated as interrupted (crash, timeout, freeze)
     stale_job_minutes: float = _float("STALE_JOB_MINUTES", 6 if SERVERLESS else 30)
 
@@ -204,30 +250,64 @@ class Settings:
     rate_limit_per_minute: int = _int("RATE_LIMIT_PER_MINUTE", 30)
     max_concurrent_jobs: int = _int("MAX_CONCURRENT_JOBS", 3)
 
+    # Who sees what. APP_PASSWORD puts the whole app behind a password. Without one, a public
+    # (serverless) deployment gives every browser its own private workspace, so visitors can't see
+    # or delete each other's projects; a local install has a single workspace and no sign-in.
+    app_password: str | None = os.getenv("APP_PASSWORD") or None
+    private_workspaces: bool = _bool("PRIVATE_WORKSPACES", SERVERLESS)
+    # Limits for visitors without an account, so a public demo can't fill the database or use up
+    # the owner's AI credit (0 = no limit)
+    visitor_retention_days: int = _int("VISITOR_RETENTION_DAYS", 30)
+    visitor_max_projects: int = _int("VISITOR_MAX_PROJECTS", 300)          # all visitors together
+    visitor_ai_daily_limit: int = _int("VISITOR_AI_DAILY_LIMIT", 100)      # all visitors together
+
     # AI
-    ai_provider: str = os.getenv("AI_PROVIDER", "anthropic").lower()   # anthropic | openai | gemini
-    anthropic_api_key: str | None = os.getenv("ANTHROPIC_API_KEY") or None
-    anthropic_model: str = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
-    anthropic_fast_model: str = os.getenv("ANTHROPIC_FAST_MODEL", "claude-haiku-5-5")
-    openai_api_key: str | None = os.getenv("OPENAI_API_KEY") or None
-    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-5")
-    openai_fast_model: str = os.getenv("OPENAI_FAST_MODEL", "gpt-5-mini")
-    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    gemini_api_key: str | None = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or None
-    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-    gemini_fast_model: str = os.getenv("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
-    gemini_base_url: str = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+    ai_provider: str = _ai_provider()                                  # anthropic | openai | gemini
+    anthropic_api_key: str | None = _key("ANTHROPIC_API_KEY")
+    anthropic_model: str = _model("ANTHROPIC_MODEL", "claude-sonnet-5-6")
+    anthropic_fast_model: str = _model("ANTHROPIC_FAST_MODEL", "claude-haiku-5-5")
+    openai_api_key: str | None = _key("OPENAI_API_KEY")
+    openai_model: str = _model("OPENAI_MODEL", "gpt-6.2-sol")
+    openai_fast_model: str = _model("OPENAI_FAST_MODEL", "gpt-6.1-terra")
+    openai_base_url: str = os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+    gemini_api_key: str | None = _key("GEMINI_API_KEY") or _key("GOOGLE_API_KEY")
+    gemini_model: str = _model("GEMINI_MODEL", "gemini-3.8-flash")
+    gemini_fast_model: str = _model("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
+    gemini_base_url: str = os.getenv("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta/openai"
     ai_timeout: float = _float("AI_TIMEOUT", 120)
     # characters of page text per chunk (~4 chars per token)
     ai_chunk_chars: int = _int("AI_CHUNK_CHARS", 24000)
     ai_max_total_chars: int = _int("AI_MAX_TOTAL_CHARS", 400000)
 
+    def ai_notes(self) -> list[str]:
+        """What the owner should know about the AI settings."""
+        notes = [n for n in _MODEL_NOTES if n.startswith(self.ai_provider.upper())]
+        if not self.ai_configured():
+            keys = self._ai_keys()
+            misplaced = next(((p, self._key_owner(p)) for p in keys if self._key_owner(p) != p), None)
+            if misplaced:
+                where, owner = misplaced
+                notes.append(f"AI is off: {KEY_SETTINGS[where]} holds a key for {_COMPANIES[owner]}. Move it to {KEY_SETTINGS[owner]}, "
+                             f"set AI_PROVIDER={owner}, and restart.")
+            elif keys:
+                notes.append(f"AI is off: AI_PROVIDER is '{self.ai_provider}', but the key that is set is "
+                             f"{' and '.join(KEY_SETTINGS[p] for p in keys)}. Set AI_PROVIDER={next(iter(keys))}, or add {KEY_SETTINGS[self.ai_provider]}.")
+        return notes
+
+    def _ai_keys(self) -> dict[str, str]:
+        keys = {"anthropic": self.anthropic_api_key, "gemini": self.gemini_api_key, "openai": self.openai_api_key}
+        return {p: k for p, k in keys.items() if k}
+
+    def _key_owner(self, provider: str) -> str:
+        """Whose key is really in this provider's setting, going by how it begins."""
+        if provider == "openai" and "api.openai.com" not in self.openai_base_url:
+            return provider                    # a compatible service may use any kind of key
+        key = self._ai_keys().get(provider, "")
+        return next((owner for start, owner in _KEY_STARTS.items() if key.startswith(start)), provider)
+
     def ai_configured(self) -> bool:
-        if self.ai_provider == "openai":
-            return bool(self.openai_api_key)
-        if self.ai_provider == "gemini":
-            return bool(self.gemini_api_key)
-        return bool(self.anthropic_api_key)
+        """There is a key for the chosen provider. One that belongs to another company is never sent."""
+        return self.ai_provider in self._ai_keys() and self._key_owner(self.ai_provider) == self.ai_provider
 
     @property
     def database_is_sqlite(self) -> bool:
@@ -261,6 +341,9 @@ class Settings:
         if self.serverless and self.allow_ephemeral_storage and not self.database_persistent:
             warnings.append("Running on temporary storage (ALLOW_EPHEMERAL_STORAGE=1): projects and files can "
                             "disappear at any time.")
+        if self.serverless and not self.app_password and not self.private_workspaces:
+            warnings.append("Everyone with this address shares one workspace and can see and delete everything in it. "
+                            "Set APP_PASSWORD, or remove PRIVATE_WORKSPACES=0.")
         if self.serverless and self.job_mode == "background":
             warnings.append("JOB_MODE=background on a serverless platform: jobs may freeze after the response.")
         return warnings

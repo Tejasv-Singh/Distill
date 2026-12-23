@@ -3,11 +3,20 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel as _Base
+from pydantic import Field, field_validator, model_validator
 
-from .security import UnsafeURL, normalize_url
+from .security import UnsafeURL, clean_value, normalize_url
 
 RenderMode = Literal["auto", "static", "js"]
+
+
+class BaseModel(_Base):
+    """Request bodies without characters that the database and file formats can't store."""
+    @model_validator(mode="before")
+    @classmethod
+    def _clean(cls, v):  # noqa: ANN001, ANN206
+        return clean_value(v) if isinstance(v, dict) else v
 
 
 class FieldSpec(BaseModel):
@@ -65,7 +74,7 @@ class ScrapeRequest(BaseModel):
 
 
 class DiscoverRequest(BaseModel):
-    url: str
+    url: str = Field(..., max_length=4000)
     use_sitemap: bool = True
     limit: int = Field(200, ge=1, le=1000)
 
@@ -79,7 +88,19 @@ class DiscoverRequest(BaseModel):
 
 
 class ProjectPatch(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200)
+    name: str = Field(..., max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if not v:
+            raise ValueError("Enter a name.")
+        return v
+
+
+class LoginRequest(_Base):
+    password: str = Field(..., min_length=1, max_length=500)
 
 
 CONVERT_FORMATS = ["pdf", "docx", "markdown", "txt", "html", "csv", "xlsx", "json", "xml", "pptx"]
@@ -97,7 +118,7 @@ class OutputOptions(BaseModel):
     include_sources: bool = True
     include_toc: bool = False
     # spreadsheets
-    sheet_source: Literal["auto", "tables", "content", "links", "rows"] = "auto"
+    sheet_source: Literal["auto", "tables", "content", "links", "rows", "records"] = "auto"
     combine_pages: bool = True
     normalize_tables: bool = True
     columns: list[str] = Field(default_factory=list, max_length=50)
@@ -113,18 +134,13 @@ class OutputOptions(BaseModel):
     tone: Optional[str] = Field(None, max_length=100)
     focus: Optional[str] = Field(None, max_length=500)
     instructions: Optional[str] = Field(None, max_length=4000)   # custom output / extra guidance
-    page_ids: list[str] = Field(default_factory=list)            # empty = all pages
+    page_ids: list[str] = Field(default_factory=list, max_length=2000)            # empty = all pages
 
 
 class OutputItem(BaseModel):
     kind: Literal["convert", "ai"]
     format: str
     download_format: Optional[str] = None  # for AI outputs: which file to render (default markdown)
-
-    @field_validator("format")
-    @classmethod
-    def _f(cls, v: str, info) -> str:  # noqa: ANN001
-        return v
 
 
 class GenerateRequest(BaseModel):
@@ -159,4 +175,11 @@ class RegenerateRequest(BaseModel):
 
 
 class ChatMessageIn(BaseModel):
-    message: str = Field(..., min_length=1, max_length=8000)
+    message: str = Field(..., max_length=8000)
+
+    @field_validator("message")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Write a message first.")
+        return v

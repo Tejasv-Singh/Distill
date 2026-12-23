@@ -8,6 +8,7 @@ from typing import Callable
 
 from ..config import settings
 from ..scraping.extractor import document_text
+from ..security import count_words
 from .prompts import BASE_SYSTEM, MAP_SYSTEM, TITLES, user_prompt
 from .providers import AIError, get_provider
 
@@ -52,48 +53,75 @@ def build_sources(docs: list[dict], include_tables: bool = True) -> list[Source]
 
 
 def md_table(t: dict) -> str:
+    """A table for the model, every row of it. (Documents use document_md.table_md, which escapes Markdown.)"""
     esc = lambda s: str(s).replace("|", "\\|").replace("\n", " ")  # noqa: E731
     lines = ["| " + " | ".join(esc(h) for h in t["headers"]) + " |",
              "|" + "---|" * len(t["headers"])]
-    lines += ["| " + " | ".join(esc(c) for c in r) + " |" for r in t["rows"][:200]]
+    lines += ["| " + " | ".join(esc(c) for c in r) + " |" for r in t["rows"]]
     return ("**" + t["caption"] + "**\n\n" if t.get("caption") else "") + "\n".join(lines)
 
 
 def _wrap(src: Source, text: str, part: str = "") -> str:
     # neutralise attempts to close the wrapper from inside the page
     safe = re.sub(r"<\s*/?\s*source", "‹source", text, flags=re.I)
-    attrs = f'id="{src.sid}" url="{src.url}" title="{_attr(src.title)}"' + (f' part="{part}"' if part else "")
+    attrs = f'id="{src.sid}" url="{_attr(src.url, 500)}" title="{_attr(src.title)}"' + (f' part="{part}"' if part else "")
     return f"<source {attrs}>\n{safe}\n</source>"
 
 
-def _attr(s: str) -> str:
-    return s.replace('"', "'").replace("<", "‹").replace(">", "›")[:200]
+def _attr(s: str, limit: int = 200) -> str:
+    return " ".join(s.replace('"', "'").replace("<", "‹").replace(">", "›").split())[:limit]
+
+
+def _cut_line(line: str, room: int) -> list[str]:
+    """An endless line in pieces, between words where there are any."""
+    out = []
+    while len(line) > room:
+        cut = line.rfind(" ", room // 2, room) + 1 or room
+        out.append(line[:cut].rstrip(" "))
+        line = line[cut:]
+    return [*out, line]
+
+
+def _split_block(block: str, max_chars: int) -> list[str]:
+    """Pieces of a block that is too long by itself, cut between lines. A table repeats its header
+    row in every piece: without it, the later rows would be columns without names."""
+    lines = block.split("\n")
+    top = next((i for i in range(len(lines) - 1) if lines[i].startswith("|") and re.fullmatch(r"\|(\s*:?-+:?\s*\|)+", lines[i + 1])), None)
+    header = "\n".join(lines[top:top + 2]) + "\n" if top is not None else ""
+    if len(header) > max_chars // 2:
+        header = ""
+    out: list[str] = []
+    cur = ""
+    for n, line in enumerate(lines):
+        room = max_chars - len(header) - 1
+        for piece in _cut_line(line, room):
+            if cur and len(cur) + len(piece) + 1 > max_chars:
+                out.append(cur.rstrip("\n"))
+                cur = header if top is not None and n > top + 1 and line.startswith("|") else ""
+            cur += piece + "\n"
+    return [*out, cur.rstrip("\n")] if cur.strip() else out
 
 
 def chunk_text(text: str, max_chars: int) -> list[str]:
-    """Split on headings, then paragraphs, keeping chunks under max_chars."""
+    """Split on headings, then paragraphs, then lines, keeping chunks under max_chars."""
     if len(text) <= max_chars:
         return [text]
-    sections = re.split(r"(?m)^(?=#{1,4} )", text)
     chunks: list[str] = []
     cur = ""
-    for sec in sections:
-        if len(sec) > max_chars:
-            for para in re.split(r"\n{2,}", sec):
-                while len(para) > max_chars:  # very long paragraph
-                    chunks.append(cur) if cur else None
-                    cur = ""
-                    chunks.append(para[:max_chars])
-                    para = para[max_chars:]
-                if len(cur) + len(para) + 2 > max_chars and cur:
-                    chunks.append(cur)
-                    cur = ""
-                cur += para + "\n\n"
-        elif len(cur) + len(sec) > max_chars and cur:
+
+    def add(part: str) -> None:
+        nonlocal cur
+        if cur and len(cur) + len(part) > max_chars:
             chunks.append(cur)
-            cur = sec
-        else:
-            cur += sec
+            cur = ""
+        cur += part
+    for sec in re.split(r"(?m)^(?=#{1,6} )", text):
+        if len(sec) <= max_chars:
+            add(sec)
+            continue
+        for para in re.split(r"\n{2,}", sec):
+            for piece in ([para] if len(para) + 2 <= max_chars else _split_block(para, max_chars - 2)):
+                add(piece + "\n\n")
     if cur.strip():
         chunks.append(cur)
     return [c for c in chunks if c.strip()]
@@ -109,7 +137,8 @@ def detect_injection(sources: list[Source]) -> list[str]:
     return hits
 
 
-async def _map_chunks(provider, sources: list[Source], progress: Callable[[str], None]) -> str:  # noqa: ANN001
+async def _map_chunks(provider, sources: list[Source], progress: Callable[[str], None]) -> list[Source]:  # noqa: ANN001
+    """Read every chunk with the fast model. Returns one Source of notes per page that had any."""
     tasks = []
     for s in sources:
         parts = chunk_text(s.text, settings.ai_chunk_chars)
@@ -124,7 +153,7 @@ async def _map_chunks(provider, sources: list[Source], progress: Callable[[str],
         nonlocal done
         s, i, n, prompt = item
         async with sem:
-            out = await provider.complete(MAP_SYSTEM, prompt, fast=True, max_tokens=3000, temperature=0)
+            out = await provider.complete(MAP_SYSTEM, prompt, fast=True, max_tokens=4000)
         done += 1
         progress(f"Reading content ({done}/{len(tasks)} chunks)")
         return s.sid, i, out
@@ -134,12 +163,7 @@ async def _map_chunks(provider, sources: list[Source], progress: Callable[[str],
     for sid, i, out in sorted(results, key=lambda r: (int(r[0][1:]), r[1])):
         if out.strip() and out.strip() != "(empty)":
             by_source.setdefault(sid, []).append(out.strip())
-    notes = []
-    for s in sources:
-        if s.sid in by_source:
-            body = _dedupe_bullets("\n".join(by_source[s.sid]))
-            notes.append(_wrap(s, "Notes extracted from this page:\n" + body))
-    return "\n\n".join(notes)
+    return [Source(s.sid, s.url, s.title, _dedupe_bullets("\n".join(by_source[s.sid]))) for s in sources if s.sid in by_source]
 
 
 def _dedupe_bullets(text: str) -> str:
@@ -201,6 +225,18 @@ def sources_section(sources: list[Source], cited: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _fit_budget(sources: list[Source], budget: int) -> bool:
+    """Shorten the longest pages until everything fits; short pages keep all their text."""
+    if sum(len(s.text) for s in sources) <= budget:
+        return False
+    left, todo = budget, sorted(sources, key=lambda s: len(s.text))
+    for i, s in enumerate(todo):
+        share = left // (len(todo) - i)
+        s.text = s.text[:share]
+        left -= len(s.text)
+    return True
+
+
 async def generate(output_type: str, docs: list[dict], opts: dict,
                    progress: Callable[[str], None] = lambda _: None) -> AIResult:
     provider = get_provider()
@@ -209,13 +245,9 @@ async def generate(output_type: str, docs: list[dict], opts: dict,
     if total == 0:
         raise AIError("bad_output", "(the scraped pages contain no text)")
     warnings = detect_injection(sources)
-    if total > settings.ai_max_total_chars:
-        # hard budget: trim the longest sources proportionally
-        ratio = settings.ai_max_total_chars / total
-        for s in sources:
-            s.text = s.text[: int(len(s.text) * ratio)]
-        warnings.append(f"Content was {total:,} characters; only the first {int(ratio * 100)}% of each "
-                        "page was used to stay within the AI budget.")
+    if _fit_budget(sources, settings.ai_max_total_chars):
+        warnings.append(f"Content was {total:,} characters, more than the AI budget of {settings.ai_max_total_chars:,}: long pages "
+                        "were shortened, short ones were used in full.")
         total = sum(len(s.text) for s in sources)
 
     strategy = "direct"
@@ -224,21 +256,25 @@ async def generate(output_type: str, docs: list[dict], opts: dict,
     else:
         strategy = "map-reduce"
         progress("Reading content in chunks")
-        material = await _map_chunks(provider, sources, progress)
+        notes = await _map_chunks(provider, sources, progress)
         # second-level reduction if the notes themselves are still too long
-        if len(material) > settings.ai_chunk_chars * 3:
+        if sum(len(n.text) for n in notes) > settings.ai_chunk_chars * 3:
             progress("Condensing notes")
-            note_src = [Source(s.sid, s.url, s.title, t) for s, t in
-                        zip(sources, re.findall(r"<source[^>]*>\n(.*?)\n</source>", material, re.S))]
-            material = await _map_chunks(provider, note_src, progress)
+            notes = await _map_chunks(provider, notes, progress) or notes
+        if not notes:
+            raise AIError("bad_output", "(no usable content was found on these pages)")
+        material = "\n\n".join(_wrap(n, "Notes extracted from this page:\n" + n.text) for n in notes)
 
     progress("Writing output")
     target = opts.get("length_words") or {"brief": 350, "standard": 900, "comprehensive": 2200}[opts.get("detail", "standard")]
     max_tokens = min(16000, max(1500, int(target * 2.2) + 800))
     prompt = user_prompt(output_type, opts, material, len(sources))
-    md = await provider.complete(BASE_SYSTEM, prompt, max_tokens=max_tokens)
-    md = _strip_wrappers(md)
-    if len(md) < 40:
+    answer = await provider.complete(BASE_SYSTEM, prompt, max_tokens=max_tokens)
+    if getattr(answer, "truncated", False):
+        warnings.append("The AI hit its length limit, so this document is cut short at the end. Choose a lower detail level or "
+                        "fewer pages, or regenerate it.")
+    md = _strip_wrappers(answer)
+    if count_words(md) < 5:
         raise AIError("bad_output", "(the response was empty)")
     if not md.lstrip().startswith("# "):
         md = f"# {opts.get('title') or TITLES[output_type]}\n\n{md}"
@@ -269,8 +305,13 @@ async def regenerate_section(md: str, section: str, docs: list[dict], opts: dict
     if idx is None:
         raise AIError("bad_output", f"(section '{section}' not found)")
     sources = build_sources(docs, opts.get("include_tables", True))
-    material = "\n\n".join(_wrap(s, s.text[: settings.ai_chunk_chars]) for s in sources)
     heading, body = sections[idx]
+    # Only the pages this section cites, if it cites any; and never more than fits one request.
+    cited = set(re.findall(r"\[(S\d+)\]", body))
+    used = [Source(s.sid, s.url, s.title, s.text) for s in sources if s.sid in cited or not cited] or \
+           [Source(s.sid, s.url, s.title, s.text) for s in sources]
+    _fit_budget(used, min(settings.ai_max_total_chars, settings.ai_chunk_chars * 5))
+    material = "\n\n".join(_wrap(s, s.text) for s in used if s.text)
     prompt = (f"Rewrite ONLY the section below of an existing document. Return the section starting with "
               f"its '## ' heading line and nothing else.\n\nCurrent section:\n{heading}\n{body.strip()}\n\n"
               + (f"<user_instructions>\n{extra}\n</user_instructions>\n\n" if extra else "")

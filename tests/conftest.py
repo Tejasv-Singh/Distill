@@ -22,17 +22,24 @@ def _free_port() -> int:
 
 
 DEMO_PORT = _free_port()
+HOSTILE_PORT = _free_port()
 os.environ.update({
     "DATABASE_URL": f"sqlite:///{_tmp}/test.db",
     "DATABASE_URL_UNPOOLED": "",          # a developer's .env (e.g. from `neon env pull`) must not leak in
     "POSTGRES_URL_NON_POOLING": "",
     "STORAGE_DIR": f"{_tmp}/files",
-    "PRIVATE_HOST_ALLOWLIST": f"localhost:{DEMO_PORT},127.0.0.1:{DEMO_PORT}",
+    # the hostile site is only allowed as "localhost": as 127.0.0.1 it plays the private address
+    "PRIVATE_HOST_ALLOWLIST": f"localhost:{DEMO_PORT},127.0.0.1:{DEMO_PORT},localhost:{HOSTILE_PORT}",
     "RATE_LIMIT_PER_MINUTE": "0",
     "MIN_CRAWL_DELAY": "0",
     "TAKE_SCREENSHOTS": "false",
     "ANTHROPIC_API_KEY": "",
     "OPENAI_API_KEY": "",
+    "GEMINI_API_KEY": "",
+    "GOOGLE_API_KEY": "",
+    "AI_PROVIDER": "anthropic",
+    "APP_PASSWORD": "",
+    "PRIVATE_WORKSPACES": "",
 })
 
 import functools  # noqa: E402
@@ -76,6 +83,25 @@ def demo_url() -> str:
     srv.shutdown()
 
 
+@pytest.fixture(scope="session")
+def _hostile_server():
+    from tests.hostile_site import Site
+    site = Site(HOSTILE_PORT, elsewhere=DEMO_PORT)
+    yield site
+    site.shutdown()
+
+
+@pytest.fixture()
+def hostile(_hostile_server, demo_url):
+    """The awkward website, reset. `hostile.url` is its address."""
+    site = _hostile_server
+    site.robots, site.bomb, site.down = b"", b"", False
+    site.hits.clear()
+    site.url = f"http://localhost:{HOSTILE_PORT}"
+    yield site
+    site.robots, site.down = b"", False
+
+
 class FakeLLM:
     """Deterministic stand-in for an LLM, used to test the pipeline without network calls."""
     name = "fake"
@@ -85,7 +111,7 @@ class FakeLLM:
     def __init__(self):
         self.calls = []
 
-    async def complete(self, system, user, *, fast=False, max_tokens=4000, temperature=0.3):  # noqa: ANN001
+    async def complete(self, system, user, *, fast=False, max_tokens=4000):  # noqa: ANN001
         self.calls.append({"system": system, "user": user, "fast": fast})
         if fast:  # map step
             return "- Buyers read roughly 400 titles a month [S1]\n- About 60 are chosen [S1]"

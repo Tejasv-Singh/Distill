@@ -9,7 +9,9 @@ Safety model
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -17,15 +19,17 @@ from urllib.parse import urlsplit
 
 from .. import generation
 from ..config import settings
-from ..db import ChatSession, GeneratedOutput, Project, ScrapedPage, ScrapingJob, local_user_id, session
+from ..db import ChatSession, GeneratedOutput, Project, ScrapingJob, session
 from ..schemas import AI_TYPES, CONVERT_FORMATS, CrawlConfig, ScrapeRequest
 from ..scraping.extractor import document_text
-from ..scraping.pipeline import run_scrape_job
+from ..scraping.pipeline import published_pages, run_scrape_job
 from ..security import UnsafeURL, normalize_url
 from .extract import extract_table, table_to_file
 from .providers import AIError, get_provider
 
-MAX_STEPS = 10
+log = logging.getLogger("distill")
+
+MAX_STEPS = 12
 CHAT_MAX_PAGES = min(30, settings.max_pages_cap)
 TABLE_FORMATS = ["csv", "xlsx", "json", "markdown"]
 
@@ -127,27 +131,36 @@ def _short(obj, limit: int = 6000) -> str:  # noqa: ANN001
     return s if len(s) <= limit else s[:limit] + "…(truncated)"
 
 
+class Stopped(Exception):
+    """The user pressed Stop, or deleted the chat."""
+
+
 class Agent:
     def __init__(self, chat_id: str):
         self.chat_id = chat_id
+        self.user_id = ""
 
     # ------------------------------------------------------------- persistence
     def _load(self) -> list[dict]:
         with session() as s:
-            return list(s.get(ChatSession, self.chat_id).messages or [])
+            c = s.get(ChatSession, self.chat_id)
+            if not c:
+                raise Stopped
+            self.user_id = c.user_id
+            return list(c.messages or [])
 
     def _save(self, messages: list[dict], **kw) -> None:
+        """Store the transcript. Raises Stopped if the user has asked to stop in the meantime."""
         with session() as s:
-            c = s.get(ChatSession, self.chat_id)
-            c.messages = messages
-            for k, v in kw.items():
-                setattr(c, k, v)
+            chat = s.query(ChatSession).filter_by(id=self.chat_id)
+            stopping = "status" not in kw and chat.with_entities(ChatSession.status).scalar() == "stopping"
+            found = chat.update({"messages": messages, **kw}, synchronize_session=False)
+        if stopping or not found:
+            raise Stopped
 
     def status(self, detail: str) -> None:
         with session() as s:
-            c = s.get(ChatSession, self.chat_id)
-            if c:
-                c.status_detail = detail[:300]
+            s.query(ChatSession).filter_by(id=self.chat_id, status="running").update({"status_detail": detail[:300]}, synchronize_session=False)
 
     # ------------------------------------------------------------------ tools
     async def scrape_website(self, args: dict, messages: list[dict]) -> tuple[dict, dict]:
@@ -178,9 +191,8 @@ class Agent:
                               delay_seconds=0.5))
         host = urlsplit(urls[0]).netloc
         self.status(f"Scraping {host}…")
-        uid = local_user_id()
         with session() as s:
-            p = Project(user_id=uid, name=f"{host} (chat)", source_url=urls[0],
+            p = Project(user_id=self.user_id, name=f"{host} (chat)", source_url=urls[0],
                         config=json.loads(req.model_dump_json()), scraping_status="queued")
             s.add(p)
             s.flush()
@@ -192,10 +204,13 @@ class Agent:
         with session() as s:
             p = s.get(Project, pid)
             job = s.get(ScrapingJob, jid)
-            pages = [{"index": i, "url": pg.url, "title": pg.title,
-                      "words": pg.extracted_content["stats"]["word_count"],
-                      "tables": pg.extracted_content["stats"]["tables"], "site_type": pg.extracted_content["site_type"]}
-                     for i, pg in enumerate(p.pages)]
+            if not p or not job:
+                raise ValueError("The project was deleted while it was being scraped.")
+            pages = []
+            for i, pg in enumerate(p.pages):
+                facts = pg.page_metadata["summary"]
+                pages.append({"index": i, "url": pg.url, "title": pg.title[:200], "words": facts["stats"]["word_count"],
+                              "tables": facts["stats"]["tables"], "site_type": facts["site_type"]})
             errors = [{"url": e["url"], "error": e["error"]} for e in (job.page_errors or [])][:10]
             name = p.name
         result = {"project_id": pid, "pages_scraped": len(pages), "pages": pages[:30], "errors": errors}
@@ -208,22 +223,25 @@ class Agent:
 
     def _project_docs(self, project_id: str, page_indexes: list[int] | None = None) -> tuple[list[dict], list[str]]:
         with session() as s:
-            p = s.get(Project, project_id)
-            if not p:
-                raise ValueError(f"No project {project_id}. Scrape first.")
-            pages = list(p.pages)
-            if page_indexes:
-                pages = [pg for i, pg in enumerate(pages) if i in set(page_indexes)]
+            p = s.get(Project, str(project_id))
+            if not p or p.user_id != self.user_id:
+                raise ValueError(f"No project {str(project_id)[:40]}. Scrape first.")
+            pages = published_pages(p)
+            wanted = {int(i) for i in page_indexes or [] if str(i).isdigit()}
+            if wanted:
+                pages = [pg for i, pg in enumerate(pages) if i in wanted]
             return [pg.extracted_content for pg in pages], [pg.id for pg in pages]
 
     async def get_page_content(self, args: dict, _: list[dict]) -> tuple[dict, dict | None]:
         docs, _ids = self._project_docs(args["project_id"])
+        if not docs:
+            return {"error": "This project has no pages."}, None
         i = int(args.get("page_index") or 0)
         if not 0 <= i < len(docs):
             return {"error": f"page_index must be 0..{len(docs) - 1}"}, None
         d = docs[i]
         text = document_text(d)
-        off = int(args.get("offset") or 0)
+        off = max(0, int(args.get("offset") or 0))
         chunk = text[off:off + 6000]
         self.status(f"Reading {d['title'][:60]}")
         return {"url": d["source_url"], "title": d["title"], "site_type": d.get("site_type"),
@@ -235,12 +253,13 @@ class Agent:
         if not docs:
             return {"error": "No pages to extract from."}, {"type": "error", "text": "No pages to extract from."}
         instruction = str(args["instruction"])[:2000]
-        cols = [re.sub(r"\W+", "_", str(c)).strip("_").lower() for c in (args.get("columns") or []) if str(c).strip()][:40]
+        cols = list(dict.fromkeys(filter(None, (re.sub(r"\W+", "_", str(c)).strip("_").lower() for c in args.get("columns") or []))))[:40]
         self.status("Extracting data…")
         table = await extract_table(docs, instruction, cols or None, progress=self.status)
         title = instruction[:120]
         oid = uuid.uuid4().hex
-        key = generation.store_output_file(args["project_id"], oid, "xlsx", table_to_file(table, "xlsx", title))
+        body = await asyncio.to_thread(table_to_file, table, "xlsx", title)
+        key = generation.store_output_file(args["project_id"], oid, "xlsx", body)
         with session() as s:
             o = GeneratedOutput(id=oid, project_id=args["project_id"], kind="extract", format="xlsx", title=title,
                                 file_path=key,
@@ -250,8 +269,9 @@ class Agent:
                                                              ensure_ascii=False, default=str),
                                 warnings=table["warnings"], status="done", stage="Done")
             s.add(o)
+        sample = [{k: v[:200] + "…" if isinstance(v, str) and len(v) > 200 else v for k, v in r.items()} for r in table["rows"][:8]]
         result = {"extraction_id": oid, "columns": table["columns"], "row_count": len(table["rows"]),
-                  "sample_rows": table["rows"][:8], "warnings": table["warnings"]}
+                  "warnings": table["warnings"], "sample_rows": sample}
         return result, {"type": "extract", "output_id": oid, "columns": table["columns"],
                         "rows": table["rows"][:12], "row_count": len(table["rows"]),
                         "warnings": table["warnings"], "instruction": instruction}
@@ -262,6 +282,8 @@ class Agent:
         with session() as s:
             o = s.get(GeneratedOutput, sid)
             p = s.get(Project, sid) if not o else None
+            if (o and o.project.user_id != self.user_id) or (p and p.user_id != self.user_id):
+                o = p = None
             if o and o.kind == "extract":
                 if fmt not in TABLE_FORMATS:
                     return ({"error": f"Tables export as {', '.join(TABLE_FORMATS)}."},
@@ -288,6 +310,8 @@ class Agent:
         await generation.run_output(nid)
         with session() as s:
             o = s.get(GeneratedOutput, nid)
+            if not o:
+                raise ValueError("The file was deleted while it was being made.")
             if o.status != "done":
                 return {"error": o.error_message}, {"type": "error", "text": o.error_message or "Export failed."}
             return ({"output_id": nid, "title": o.title, "download_url": f"/api/outputs/{nid}/download"},
@@ -296,59 +320,108 @@ class Agent:
 
     # ------------------------------------------------------------------- loop
     async def run(self) -> None:
-        messages = self._load()
+        messages: list[dict] = []
+        end: dict | None = None
         try:
+            messages = self._load()
             provider = get_provider()
+            # What the model sees. Cut and repaired once, then only added to: the providers tie a
+            # model's thinking to the exact conversation before it.
+            history = _history(messages)
+
+            def add(message: dict) -> None:
+                messages.append(message)
+                history.append(_for_model(message))
+                self._save(messages)
             for _ in range(MAX_STEPS):
                 self.status("Thinking…")
-                history = _trim(messages)
-                turn = await provider.chat(SYSTEM, [_strip_display(m) for m in history], TOOLS, max_tokens=3000)
-                messages.append({"role": "assistant", "content": turn.text,
-                                 "tool_calls": [{"id": c.id, "name": c.name, "input": c.input,
-                                                **({"extra": c.extra} if c.extra else {})}
-                                               for c in turn.tool_calls]})
-                self._save(messages)
+                turn = await provider.chat(SYSTEM, history, TOOLS, max_tokens=3000)
+                add({"role": "assistant", "content": turn.text,
+                     "tool_calls": [{"id": c.id, "name": c.name, "input": c.input, **({"extra": c.extra} if c.extra else {})}
+                                    for c in turn.tool_calls],
+                     **({"raw": turn.raw} if getattr(turn, "raw", None) and turn.tool_calls else {})})
                 if not turn.tool_calls:
+                    if not turn.text.strip():
+                        end = {"error": "The AI sent an empty answer. Send your message again."}
                     break
                 for call in turn.tool_calls:
-                    fn = getattr(self, call.name, None) if call.name in {t["name"] for t in TOOLS} else None
-                    try:
-                        if fn is None:
-                            raise ValueError(f"Unknown tool {call.name}")
-                        result, display = await fn(call.input or {}, messages)
-                    except AIError as e:
-                        result, display = {"error": str(e)}, {"type": "error", "text": str(e)}
-                    except Exception as e:  # noqa: BLE001
-                        result, display = ({"error": f"{type(e).__name__}: {e}"},
-                                           {"type": "error", "text": f"{call.name} failed: {e}"})
-                    messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name,
-                                     "content": _short(result), "display": display})
-                    self._save(messages)
+                    result, display = await self._call(call, messages)
+                    add({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": _short(result), "display": display})
             else:
-                messages.append({"role": "assistant", "content": "I stopped after several steps. Tell me how to continue.",
-                                 "tool_calls": []})
+                end = {"content": "I stopped after several steps. Tell me how to continue."}
+        except Stopped:
+            end = {"content": "Stopped."}
+        except asyncio.CancelledError:              # Stop, in this process; or the server is shutting down
+            end = {"content": "Stopped."}
+            raise
         except AIError as e:
-            messages.append({"role": "assistant", "content": "", "tool_calls": [], "error": str(e)})
+            end = {"error": str(e)}
         except Exception as e:  # noqa: BLE001
-            messages.append({"role": "assistant", "content": "", "tool_calls": [],
-                             "error": f"Something went wrong: {type(e).__name__}: {e}"})
+            log.exception("assistant failed in chat %s", self.chat_id)
+            end = {"error": f"Something went wrong: {type(e).__name__}: {str(e)[:300]}"}
         finally:
-            self._save(messages, status="idle", status_detail="", updated_at=datetime.now(timezone.utc))
+            if end:
+                messages.append({"role": "assistant", "content": "", "tool_calls": [], **end})
+            for m in messages:
+                m.pop("raw", None)                  # only needed while the run lasts
+            try:
+                self._save(messages, status="idle", status_detail="", updated_at=datetime.now(timezone.utc))
+            except Stopped:                         # the chat was deleted
+                pass
+
+    async def _call(self, call, messages: list[dict]) -> tuple[dict, dict | None]:  # noqa: ANN001
+        """Run one tool call. Problems go back to the model as a result, so it can react to them."""
+        fn = getattr(self, call.name, None) if call.name in {t["name"] for t in TOOLS} else None
+        try:
+            if fn is None:
+                raise ValueError(f"Unknown tool {call.name}")
+            return await fn(call.input or {}, messages)
+        except (AIError, Stopped) as e:
+            if isinstance(e, Stopped):
+                raise
+            return {"error": str(e)}, {"type": "error", "text": str(e)}
+        except KeyError as e:
+            return {"error": f"Missing argument {e}."}, {"type": "error", "text": f"{call.name}: missing argument {e}."}
+        except Exception as e:  # noqa: BLE001
+            log.exception("tool %s failed", call.name)
+            return ({"error": f"{type(e).__name__}: {str(e)[:500]}"}, {"type": "error", "text": f"{call.name} failed: {str(e)[:300]}"})
 
 
-def _strip_display(m: dict) -> dict:
+def _for_model(m: dict) -> dict:
     return {k: v for k, v in m.items() if k not in ("display", "error")}
 
 
-def _trim(messages: list[dict], keep: int = 40) -> list[dict]:
-    """Keep the conversation bounded without orphaning tool results."""
-    msgs = [m for m in messages if not (m["role"] == "assistant" and m.get("error"))]
-    if len(msgs) <= keep:
-        return msgs
-    cut = len(msgs) - keep
-    while cut < len(msgs) and msgs[cut]["role"] != "user":
-        cut += 1
-    return msgs[cut:]
+def _history(messages: list[dict], keep: int = 40) -> list[dict]:
+    """The conversation as the providers accept it: bounded, starting with a user message, and with a
+    result for every tool call. A restart in the middle of a call leaves one without, and every
+    later message in that chat would be refused."""
+    msgs = [_for_model(m) for m in messages if not (m["role"] == "assistant" and m.get("error"))]
+    if len(msgs) > keep:
+        users = [i for i, m in enumerate(msgs) if m["role"] == "user"]
+        # from the first user message inside the window; if the latest one is older, from there
+        start = next((i for i in users if i >= len(msgs) - keep), users[-1] if users else 0)
+        msgs = msgs[start:]
+    out: list[dict] = []
+    open_calls: dict[str, str] = {}
+
+    def close() -> None:
+        for cid, name in open_calls.items():
+            out.append({"role": "tool", "tool_call_id": cid, "name": name,
+                        "content": '{"error": "This was interrupted before it finished."}'})
+        open_calls.clear()
+    for m in msgs:
+        if m["role"] == "tool":
+            if m["tool_call_id"] not in open_calls:         # its call was cut away
+                continue
+            del open_calls[m["tool_call_id"]]
+        else:
+            close()
+            m = {k: v for k, v in m.items() if k != "raw"}
+        out.append(m)
+        if m["role"] == "assistant":
+            open_calls.update({c["id"]: c["name"] for c in m.get("tool_calls") or []})
+    close()
+    return out
 
 
 def chat_title(text: str) -> str:

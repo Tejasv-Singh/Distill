@@ -8,21 +8,22 @@ if %errorlevel%==0 (set "PY=py -3") else (set "PY=python")
 %PY% -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" >nul 2>nul
 if errorlevel 1 goto :nopython
 
-rem ---- first run: virtual environment + dependencies ----
+rem ---- virtual environment + dependencies (again whenever requirements.txt has changed) ----
 if not exist ".venv\Scripts\python.exe" (
   echo Creating virtual environment...
   %PY% -m venv .venv
   if errorlevel 1 goto :fail
 )
 call ".venv\Scripts\activate.bat"
-if not exist ".venv\deps-installed.txt" (
-  echo Installing dependencies - first run only, takes a few minutes...
+fc /b requirements.txt ".venv\deps-installed.txt" >nul 2>nul
+if errorlevel 1 (
+  echo Installing dependencies - takes a few minutes the first time...
   python -m pip install --upgrade pip
   pip install -r requirements.txt
   if errorlevel 1 goto :fail
   echo Downloading the headless browser for JavaScript sites...
   python -m playwright install chromium
-  echo ok> ".venv\deps-installed.txt"
+  copy /y requirements.txt ".venv\deps-installed.txt" >nul
 )
 if not exist ".env" copy ".env.example" ".env" >nul
 

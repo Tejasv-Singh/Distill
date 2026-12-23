@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html as htmllib
 import io
+import logging
 import re
 import textwrap
 from datetime import date
 
 from markdown_it import MarkdownIt
 
-from ..scraping.fetcher import Fetcher, FetchError
-from .mdparse import parse, runs_text
+from ..scraping.fetcher import Fetcher
+from .document_md import slugify
+from .mdparse import image_srcs, inline_runs, parse, runs_text
+from .pdf_basic import render_pdf_basic, split_wide
+
+log = logging.getLogger("distill")
 
 _md_html = MarkdownIt("commonmark", {"html": False, "linkify": False, "typographer": True}).enable(["table", "strikethrough"])
 
@@ -45,20 +51,23 @@ li { margin: 2px 0; }
 
 def first_title(md: str, fallback: str = "Document") -> str:
     m = re.search(r"(?m)^# (.+)$", md)
-    return m.group(1).strip() if m else fallback
-
-
-def strip_images(md: str) -> str:
-    return re.sub(r"!\[[^\]]*\]\([^)]*\)\n?", "", md)
+    blocks = parse(m.group(0)) if m else []       # through the parser: "\\_\\_init\\_\\_" is __init__
+    return (runs_text(blocks[0]["runs"]).strip() if blocks and "runs" in blocks[0] else "") or fallback
 
 
 def render_html(md: str, opts: dict) -> str:
-    if not opts.get("include_images", True):
-        md = strip_images(md)
-    body = _md_html.render(md)
-    body = body.replace("<a href=", '<a rel="noopener noreferrer nofollow" target="_blank" href=')
+    tokens = _md_html.parse(md)
+    seen: dict[str, int] = {}
+    for i, t in enumerate(tokens):
+        if t.type == "heading_open":       # anchors for the table of contents
+            t.attrSet("id", slugify(runs_text(inline_runs(tokens[i + 1])), seen))
+        elif t.type == "inline" and not opts.get("include_images", True):
+            t.children = [c for c in t.children or [] if c.type != "image"]
+    body = _md_html.renderer.render(tokens, _md_html.options, {})
+    body = re.sub(r'<a href="(?!#)', '<a rel="noopener noreferrer nofollow" target="_blank" href="', body)
     title = htmllib.escape(first_title(md))
-    return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    lang = opts.get("language") if re.fullmatch(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*", opts.get("language") or "") else "en"
+    return (f'<!DOCTYPE html><html lang="{lang.replace("_", "-")}"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<meta name="generator" content="Distill"><title>{title}</title>'
             f"<style>{PRINT_CSS}</style></head><body>{body}"
@@ -66,157 +75,128 @@ def render_html(md: str, opts: dict) -> str:
 
 
 # --------------------------------------------------------------------- images
-async def fetch_images(srcs: list[str], limit: int = 12, fetcher: Fetcher | None = None) -> dict[str, bytes]:
-    """Download images through the SSRF-safe fetcher; convert anything unusual to PNG."""
+MAX_IMAGES = 40
+IMAGE_SECONDS = 45          # for all images of a document together
+
+
+def _usable_image(body: bytes) -> bytes | None:
+    """The image in a format every renderer reads, scaled down to document size; None if it isn't
+    an image worth including."""
     from PIL import Image
 
+    try:
+        img = Image.open(io.BytesIO(body))
+        if img.width < 16 or img.height < 16 or img.width * img.height > 50_000_000:   # icons; decompression bombs
+            return None
+        img.load()
+        fmt = img.format
+        big = max(img.size) > 1600
+        if fmt in ("PNG", "JPEG", "GIF") and img.mode in ("RGB", "RGBA", "L", "P") and not (big and len(body) > 300_000):
+            return body
+        img = img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB")
+        if big:
+            img.thumbnail((1600, 1600))
+        buf = io.BytesIO()
+        if img.mode == "RGB" and fmt != "PNG":
+            img.save(buf, "JPEG", quality=85)
+        else:
+            img.save(buf, "PNG")
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001 - not an image we can use
+        return None
+
+
+async def fetch_images(srcs: list[str], limit: int = MAX_IMAGES, fetcher: Fetcher | None = None) -> dict[str, bytes]:
+    """Download images through the SSRF-safe fetcher, a few at a time. Whatever hasn't arrived when
+    the time is up is left out, so one slow server can't hold up a document."""
     own = fetcher is None
     fetcher = fetcher or Fetcher()
     out: dict[str, bytes] = {}
+    sem = asyncio.Semaphore(6)
+
+    async def one(src: str) -> None:
+        async with sem:
+            with contextlib.suppress(Exception):
+                _, status, _, body = await asyncio.wait_for(fetcher.get(src, max_bytes=10_000_000), 20)
+                if status == 200 and body and (img := await asyncio.to_thread(_usable_image, body)):
+                    out[src] = img
     try:
-        for src in list(dict.fromkeys(s for s in srcs if s and s.startswith(("http://", "https://"))))[:limit]:
-            try:
-                _, status, headers, body = await asyncio.wait_for(fetcher.get(src, max_bytes=5_000_000), 15)
-            except (FetchError, asyncio.TimeoutError):
-                continue
-            if status != 200 or not body:
-                continue
-            try:
-                img = Image.open(io.BytesIO(body))
-                img.load()
-                if img.width < 16 or img.height < 16:
-                    continue
-                if img.format not in ("PNG", "JPEG", "GIF") or img.mode not in ("RGB", "RGBA", "L", "P"):
-                    buf = io.BytesIO()
-                    img.convert("RGBA" if "A" in img.getbands() else "RGB").save(buf, "PNG")
-                    body = buf.getvalue()
-                out[src] = body
-            except Exception:  # noqa: BLE001 - not an image we can use
-                continue
+        wanted = [s for s in dict.fromkeys(srcs) if s and s.startswith(("http://", "https://"))][:limit]
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*(one(s) for s in wanted)), IMAGE_SECONDS)
     finally:
         if own:
             await fetcher.close()
     return out
 
 
-def image_srcs(md: str) -> list[str]:
-    return re.findall(r"!\[[^\]]*\]\(([^)\s]+)", md)
+async def load_images(md: str, opts: dict) -> tuple[dict[str, bytes], list[str]]:
+    """(images, warnings) for a document."""
+    srcs = image_srcs(md) if opts.get("include_images", True) else []
+    if not srcs:
+        return {}, []
+    images = await fetch_images(srcs)
+    left = len(srcs) - len(images)
+    return images, [f"{left} of {len(srcs)} image(s) couldn't be included (unavailable, too small or in a format "
+                    "documents don't support)."] if left else []
 
 
 # ------------------------------------------------------------------------ PDF
 async def render_pdf(md: str, opts: dict) -> tuple[bytes, list[str]]:
     from ..config import settings
-    if not settings.js_rendering:
-        # no browser on this deployment (e.g. Vercel): go straight to the ReportLab renderer
-        imgs = await fetch_images(image_srcs(md)) if opts.get("include_images", True) else {}
-        return await asyncio.to_thread(render_pdf_reportlab, md, opts, imgs), []
-    html = render_html(md, opts)
-    fetcher = Fetcher()
-    try:
-        ctx, page = await fetcher.new_guarded_page()   # every image request is SSRF-checked
+    if settings.js_rendering:
+        fetcher = Fetcher()
         try:
-            await page.set_content(html, wait_until="load", timeout=30000)
-            pdf = await page.pdf(format="A4", print_background=True,
-                                 margin={"top": "18mm", "bottom": "18mm", "left": "16mm", "right": "16mm"},
-                                 display_header_footer=True, header_template="<span></span>",
-                                 footer_template='<div style="font-size:8px;color:#9ca3af;width:100%;text-align:center">'
-                                                 '<span class="pageNumber"></span> / <span class="totalPages"></span></div>')
-            return pdf, []
+            return await asyncio.wait_for(_chromium_pdf(fetcher, render_html(md, opts)), 120), []
+        except Exception as e:  # noqa: BLE001  (no browser, or it failed on this document)
+            log.warning("PDF: Chromium unavailable, using the basic renderer: %s", str(e).splitlines()[0][:200] if str(e) else type(e).__name__)
+            fallback = ["PDF made with the basic renderer (no browser available)."]
         finally:
-            await ctx.close()
-    except FetchError:
-        imgs = await fetch_images(image_srcs(md), fetcher=fetcher) if opts.get("include_images", True) else {}
-        return render_pdf_reportlab(md, opts, imgs), ["PDF made with the basic renderer (no browser available)."]
+            await fetcher.close()
+    else:
+        fallback = []           # expected on this deployment (e.g. Vercel)
+    images, warnings = await load_images(md, opts)
+    pdf, more = await asyncio.to_thread(render_pdf_basic, md, opts, images)
+    return pdf, fallback + warnings + more
+
+
+async def _chromium_pdf(fetcher: Fetcher, html: str) -> bytes:
+    ctx, page = await fetcher.new_guarded_page()   # every image request is SSRF-checked
+    try:
+        await page.set_content(html, wait_until="domcontentloaded", timeout=30000)
+        with contextlib.suppress(Exception):       # images that don't arrive in time are left out
+            await page.wait_for_load_state("load", timeout=20000)
+        return await page.pdf(format="A4", print_background=True,
+                              margin={"top": "18mm", "bottom": "18mm", "left": "16mm", "right": "16mm"},
+                              display_header_footer=True, header_template="<span></span>",
+                              footer_template='<div style="font-size:8px;color:#9ca3af;width:100%;text-align:center">'
+                                              '<span class="pageNumber"></span> / <span class="totalPages"></span></div>')
     finally:
-        await fetcher.close()
-
-
-def _rl_inline(runs: list[dict]) -> str:
-    out = []
-    for r in runs:
-        if "image" in r:
-            continue
-        t = htmllib.escape(r["text"]).replace("\n", "<br/>")
-        if r["code"]:
-            t = f'<font face="Courier">{t}</font>'
-        if r["bold"]:
-            t = f"<b>{t}</b>"
-        if r["italic"]:
-            t = f"<i>{t}</i>"
-        if r["link"] and r["link"].startswith(("http://", "https://")):
-            t = f'<a href="{htmllib.escape(r["link"])}" color="#4f46e5">{t}</a>'
-        out.append(t)
-    return "".join(out)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ctx.close(), 5)
 
 
 def render_pdf_reportlab(md: str, opts: dict, images: dict[str, bytes]) -> bytes:
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.platypus import (Image, ListFlowable, ListItem, Paragraph, Preformatted, SimpleDocTemplate,
-                                    Spacer, Table, TableStyle)
-
-    ss = getSampleStyleSheet()
-    body = ParagraphStyle("b", parent=ss["BodyText"], fontSize=10.5, leading=15)
-    cell = ParagraphStyle("c", parent=body, fontSize=8.5, leading=11)
-    quote = ParagraphStyle("q", parent=body, leftIndent=12, textColor=colors.HexColor("#374151"),
-                           borderColor=colors.HexColor("#4f46e5"), borderPadding=(4, 4, 4, 8), borderWidth=0)
-    code = ParagraphStyle("code", parent=ss["Code"], fontSize=8, leading=10, backColor=colors.HexColor("#f3f4f6"))
-    hs = {1: ss["Title"], 2: ss["Heading2"], 3: ss["Heading3"], 4: ss["Heading4"], 5: ss["Heading5"], 6: ss["Heading6"]}
-    width = A4[0] - 36 * mm
-    story = []
-    for b in parse(md if opts.get("include_images", True) else strip_images(md)):
-        t = b["type"]
-        if t == "heading":
-            story.append(Paragraph(_rl_inline(b["runs"]), hs[b["level"]]))
-        elif t == "paragraph":
-            story.append(Paragraph(_rl_inline(b["runs"]), body))
-        elif t == "quote":
-            story.append(Paragraph(_rl_inline(b["runs"]), quote))
-        elif t == "list":
-            items = [ListItem(Paragraph(_rl_inline(it["runs"]), body), leftIndent=12 + 12 * it["level"])
-                     for it in b["items"]]
-            story.append(ListFlowable(items, bulletType="1" if b["ordered"] else "bullet", start=1 if b["ordered"] else None))
-        elif t == "code":
-            story.append(Preformatted(b["text"], code))
-        elif t == "table":
-            data = ([[Paragraph(f"<b>{htmllib.escape(h)}</b>", cell) for h in b["headers"]]] if b["headers"] else []) + \
-                   [[Paragraph(htmllib.escape(c), cell) for c in r] for r in b["rows"]]
-            if data:
-                ncol = max(len(r) for r in data)
-                data = [r + [""] * (ncol - len(r)) for r in data]
-                tbl = Table(data, colWidths=[width / ncol] * ncol, repeatRows=1 if b["headers"] else 0)
-                tbl.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#e5e7eb")),
-                                         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f9fafb")),
-                                         ("VALIGN", (0, 0), (-1, -1), "TOP")]))
-                story.append(tbl)
-        elif t == "image" and b["src"] in images:
-            try:
-                from PIL import Image as PILImage
-                im = PILImage.open(io.BytesIO(images[b["src"]]))
-                w = min(width, im.width)
-                story.append(Image(io.BytesIO(images[b["src"]]), width=w, height=w * im.height / im.width))
-            except Exception:  # noqa: BLE001
-                pass
-        elif t == "hr":
-            story.append(Spacer(1, 8))
-        story.append(Spacer(1, 4))
-    buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=18 * mm,
-                      bottomMargin=18 * mm, title=first_title(md)).build(story)
-    return buf.getvalue()
+    """The basic renderer's PDF alone, without its warnings."""
+    return render_pdf_basic(md, opts, images)[0]
 
 
 # ----------------------------------------------------------------------- DOCX
-def _docx_hyperlink(paragraph, url: str, text: str, bold: bool, italic: bool):  # noqa: ANN001, ANN202
+def _docx_hyperlink(paragraph, url: str, text: str, bold: bool, italic: bool, bookmark: str | None = None):  # noqa: ANN001, ANN202
     from docx.opc.constants import RELATIONSHIP_TYPE as RT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
-    r_id = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
     link = OxmlElement("w:hyperlink")
-    link.set(qn("r:id"), r_id)
+    if bookmark:
+        link.set(qn("w:anchor"), bookmark)
+    else:
+        # part.relate_to() searches all earlier links on every call
+        known = paragraph.part.__dict__.setdefault("_distill_links", {})
+        if url not in known:
+            known[url] = f"rIdLink{len(known) + 1}"
+            paragraph.part.rels.add_relationship(RT.HYPERLINK, url, known[url], is_external=True)
+        link.set(qn("r:id"), known[url])
     run = OxmlElement("w:r")
     rpr = OxmlElement("w:rPr")
     color = OxmlElement("w:color")
@@ -238,11 +218,46 @@ def _docx_hyperlink(paragraph, url: str, text: str, bold: bool, italic: bool):  
     paragraph._p.append(link)
 
 
-def _docx_runs(par, runs: list[dict]) -> None:  # noqa: ANN001
+def _docx_bookmark(paragraph, name: str, number: int) -> None:  # noqa: ANN001
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    for tag in ("w:bookmarkStart", "w:bookmarkEnd"):
+        el = OxmlElement(tag)
+        el.set(qn("w:id"), str(number))
+        if tag.endswith("Start"):
+            el.set(qn("w:name"), name)
+        paragraph._p.append(el)
+
+
+def _docx_numbering(doc, style: str, start: int, known: dict) -> int | None:  # noqa: ANN001
+    """A fresh numbering sequence for a list style. Without one, Word continues counting from the
+    previous numbered list in the document. `known` is kept between calls: finding a free number
+    means reading all earlier ones."""
+    from docx.oxml.numbering import CT_Num
+    try:
+        numbering = doc.part.numbering_part.numbering_definitions._numbering
+        if style not in known:
+            num_id = doc.styles[style].element.pPr.numPr.numId.val
+            known[style] = numbering.num_having_numId(num_id).abstractNumId.val
+            known.setdefault("next", numbering._next_numId)
+        num = CT_Num.new(known["next"], known[style])
+        numbering._insert_num(num)
+        known["next"] += 1
+        num.add_lvlOverride(ilvl=0).add_startOverride(start)
+        return num.numId
+    except (AttributeError, KeyError):
+        return None
+
+
+def _docx_runs(par, runs: list[dict], bookmarks: dict[str, str] | None = None) -> None:  # noqa: ANN001
     from docx.shared import Pt
 
     for r in runs:
         if "image" in r or not r["text"]:
+            continue
+        if r["link"] and r["link"].startswith("#") and (bookmarks or {}).get(r["link"][1:]):
+            _docx_hyperlink(par, "", r["text"], r["bold"], r["italic"], bookmarks[r["link"][1:]])
             continue
         if r["link"] and r["link"].startswith(("http://", "https://")):
             _docx_hyperlink(par, r["link"], r["text"], r["bold"], r["italic"])
@@ -254,11 +269,10 @@ def _docx_runs(par, runs: list[dict]) -> None:  # noqa: ANN001
             run.font.size = Pt(9.5)
 
 
-def _docx_toc(doc) -> None:  # noqa: ANN001
+def _docx_toc(p) -> None:  # noqa: ANN001
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
-    p = doc.add_paragraph()
     run = p.add_run()
     for kind, text in (("begin", None), (None, 'TOC \\o "1-3" \\h \\z \\u'), ("separate", None),
                        (None, None), ("end", None)):
@@ -277,12 +291,16 @@ def _docx_toc(doc) -> None:  # noqa: ANN001
             run._r.append(t)
 
 
+DOCX_MAX_COLS = 12          # more don't fit a page; Word itself refuses tables above 63
+
+
 def render_docx(md: str, opts: dict, images: dict[str, bytes]) -> bytes:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Inches, Pt, RGBColor
+    from docx.text.paragraph import Paragraph
 
     doc = Document()
     st = doc.styles["Normal"]
@@ -292,34 +310,69 @@ def render_docx(md: str, opts: dict, images: dict[str, bytes]) -> bytes:
         doc.styles[f"Heading {lvl}"].font.color.rgb = RGBColor(*ACCENT) if lvl > 1 else RGBColor(0x11, 0x18, 0x27)
     sec = doc.sections[0]
     sec.left_margin = sec.right_margin = Inches(0.9)
-    doc.core_properties.title = first_title(md)
+    doc.core_properties.title = first_title(md)[:255]          # the format's limit
     doc.core_properties.author = "Distill"
 
-    blocks = parse(md)
+    end = doc.element.body.sectPr
+    style_ids: dict[str, str] = {}
+    numbering: dict = {}
+
+    def add(style: str = "") -> Paragraph:
+        """doc.add_paragraph(), which goes through all paragraphs and all of Word's styles on every call."""
+        p = OxmlElement("w:p")
+        end.addprevious(p)
+        if style:
+            if style not in style_ids:
+                style_ids[style] = doc.styles[style].style_id
+            p.style = style_ids[style]
+        return Paragraph(p, doc)
+
+    blocks = [b for b in parse(md) if b["type"] != "image" or opts.get("include_images", True)]
+    seen: dict[str, int] = {}
+    slugs = [slugify(runs_text(b["runs"]), seen) for b in blocks if b["type"] == "heading"]
+    bookmarks = {slug: f"_distill_{i}" for i, slug in enumerate(slugs)}
+    n_heading = 0
     first_h1 = True
     for b in blocks:
         t = b["type"]
         if t == "heading":
             if b["level"] == 1 and first_h1:
-                doc.add_heading(runs_text(b["runs"]), level=0)
+                p = add("Title")
+                p.add_run(runs_text(b["runs"]))
                 first_h1 = False
+                _docx_bookmark(p, bookmarks[slugs[n_heading]], n_heading)
+                n_heading += 1
                 if opts.get("include_toc") and "## Contents" not in md:
-                    _docx_toc(doc)
+                    _docx_toc(add())
                 continue
-            p = doc.add_heading(level=min(b["level"], 4))
-            _docx_runs(p, b["runs"])
+            p = add(f"Heading {min(b['level'], 4)}")
+            _docx_runs(p, b["runs"], bookmarks)
+            _docx_bookmark(p, bookmarks[slugs[n_heading]], n_heading)
+            n_heading += 1
         elif t == "paragraph":
-            _docx_runs(doc.add_paragraph(), b["runs"])
+            _docx_runs(add(), b["runs"], bookmarks)
         elif t == "quote":
-            p = doc.add_paragraph(style="Intense Quote" if "AI interpretation" not in runs_text(b["runs"]) else "Quote")
-            _docx_runs(p, b["runs"])
+            p = add("Intense Quote" if "AI interpretation" not in runs_text(b["runs"]) else "Quote")
+            _docx_runs(p, b["runs"], bookmarks)
         elif t == "list":
+            sequence: dict[int, tuple[int, int | None]] = {}       # level -> (last number, Word numbering id)
             for it in b["items"]:
-                base = "List Number" if b["ordered"] else "List Bullet"
-                style = base if it["level"] == 0 else f"{base} {min(it['level'] + 1, 3)}"
-                _docx_runs(doc.add_paragraph(style=style), it["runs"])
+                lvl, number = min(it["level"], 2), it["number"]
+                style = ("List Bullet" if number is None else "List Number") + (f" {lvl + 1}" if lvl else "")
+                p = add(style)
+                _docx_runs(p, it["runs"], bookmarks)
+                for deeper in [k for k in sequence if k > lvl]:
+                    del sequence[deeper]
+                if number is not None:
+                    last, num_id = sequence.get(lvl, (None, None))
+                    if last is None or number != last + 1:
+                        num_id = _docx_numbering(doc, style, number, numbering)
+                    sequence[lvl] = (number, num_id)
+                    if num_id is not None:
+                        pr = p._p.get_or_add_pPr().get_or_add_numPr()
+                        pr.get_or_add_ilvl().val, pr.get_or_add_numId().val = 0, num_id
         elif t == "code":
-            p = doc.add_paragraph()
+            p = add()
             shd = OxmlElement("w:shd")
             shd.set(qn("w:val"), "clear")
             shd.set(qn("w:fill"), "F3F4F6")
@@ -328,33 +381,40 @@ def render_docx(md: str, opts: dict, images: dict[str, bytes]) -> bytes:
             run.font.name = "Consolas"
             run.font.size = Pt(9)
         elif t == "table":
-            ncol = max([len(b["headers"])] + [len(r) for r in b["rows"]] + [1])
-            table = doc.add_table(rows=0, cols=ncol)
-            table.style = "Light Grid Accent 1"
-            if b["headers"]:
-                cells = table.add_row().cells
-                for i, h in enumerate(b["headers"]):
-                    cells[i].text = h
-                    for r in cells[i].paragraphs[0].runs:
-                        r.bold = True
-            for row in b["rows"][:2000]:
-                cells = table.add_row().cells
-                for i, c in enumerate(row[:ncol]):
-                    cells[i].text = c
-            doc.add_paragraph()
+            for label, headers, rows in split_wide(b["headers"], b["rows"], DOCX_MAX_COLS):
+                if label:
+                    add().add_run(label).italic = True
+                data = ([headers] if headers else []) + rows
+                if not data:
+                    continue
+                table = doc.add_table(rows=len(data), cols=len(data[0]))
+                table.style = "Light Grid Accent 1"
+                # written through the XML elements: python-docx's cell objects take minutes on long tables
+                for i, (tr, row) in enumerate(zip(table._tbl.tr_lst, data)):
+                    for tc, value in zip(tr.tc_lst, row):
+                        run = tc.p_lst[0].add_r()
+                        run.text = value
+                        if i == 0 and headers:
+                            run.get_or_add_rPr().append(OxmlElement("w:b"))
+                add()
         elif t == "image" and b["src"] in images:
             try:
-                doc.add_picture(io.BytesIO(images[b["src"]]), width=Inches(5.8))
-                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                from PIL import Image as PILImage
+                im = PILImage.open(io.BytesIO(images[b["src"]]))
+                scale = min(1.0, 5.8 * 96 / im.width, 7.5 * 96 / im.height)      # never enlarge; fit the page
+                p = add()
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p.add_run().add_picture(io.BytesIO(images[b["src"]]), width=Inches(im.width * scale / 96))
                 if b.get("alt"):
-                    cap = doc.add_paragraph(b["alt"])
+                    cap = add()
+                    run = cap.add_run(b["alt"])
+                    run.italic = True
+                    run.font.size = Pt(9)
                     cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    cap.runs[0].italic = True
-                    cap.runs[0].font.size = Pt(9)
             except Exception:  # noqa: BLE001
                 pass
         elif t == "hr":
-            doc.add_paragraph()
+            add()
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -363,39 +423,52 @@ def render_docx(md: str, opts: dict, images: dict[str, bytes]) -> bytes:
 # ------------------------------------------------------------------------ TXT
 def render_txt(md: str, opts: dict) -> bytes:
     out: list[str] = []
-    for b in parse(strip_images(md)):
+    for b in parse(md):
         t = b["type"]
         if t == "heading":
             text = runs_text(b["runs"])
             under = "=" if b["level"] == 1 else "-" if b["level"] == 2 else ""
             out += ["", text.upper() if b["level"] == 1 else text] + ([under * min(len(text), 80)] if under else []) + [""]
         elif t in ("paragraph", "quote"):
-            text = _txt_inline(b["runs"])
-            out += textwrap.wrap(text, 88, initial_indent="  " if t == "quote" else "",
-                                 subsequent_indent="  " if t == "quote" else "") + [""]
+            pad = "  " if t == "quote" else ""
+            out += _wrap(_txt_inline(b["runs"]), 88, pad, pad) + [""]
         elif t == "list":
-            for n, it in enumerate(b["items"], 1):
-                bullet = f"{n}." if b["ordered"] and it["level"] == 0 else "-"
+            for it in b["items"]:
+                bullet = f"{it['number']}." if it["number"] is not None else "-"
                 ind = "  " * it["level"]
-                out += textwrap.wrap(_txt_inline(it["runs"]), 88, initial_indent=f"{ind}{bullet} ",
-                                     subsequent_indent=ind + " " * (len(bullet) + 1))
+                out += _wrap(_txt_inline(it["runs"]), 88, f"{ind}{bullet} ", ind + " " * (len(bullet) + 1))
             out.append("")
         elif t == "code":
             out += ["    " + line for line in b["text"].splitlines()] + [""]
         elif t == "table":
-            rows = ([b["headers"]] if b["headers"] else []) + b["rows"]
-            if rows:
-                ncol = max(len(r) for r in rows)
-                rows = [r + [""] * (ncol - len(r)) for r in rows]
-                widths = [min(40, max(len(r[i]) for r in rows)) for i in range(ncol)]
-                fmt = lambda r: "  ".join(c[:40].ljust(widths[i]) for i, c in enumerate(r)).rstrip()  # noqa: E731
-                out.append(fmt(rows[0]))
-                if b["headers"]:
-                    out.append("  ".join("-" * w for w in widths))
-                out += [fmt(r) for r in rows[1:]] + [""]
+            out += _txt_table(b["headers"], b["rows"]) + [""]
         elif t == "hr":
             out += ["-" * 40, ""]
     return ("\n".join(out).strip() + "\n").encode("utf-8")
+
+
+def _wrap(text: str, width: int, first: str = "", rest: str = "") -> list[str]:
+    # long words (web addresses) stay in one piece so they can still be copied
+    return textwrap.wrap(text, width, initial_indent=first, subsequent_indent=rest, break_long_words=False, break_on_hyphens=False)
+
+
+def _txt_table(headers: list[str], rows: list[list[str]]) -> list[str]:
+    """Aligned columns; long cells continue on the next line instead of being cut."""
+    data = ([headers] if headers else []) + rows
+    if not data:
+        return []
+    ncol = max(len(r) for r in data)
+    data = [r + [""] * (ncol - len(r)) for r in data]
+    cap = max(12, min(40, 120 // ncol))
+    widths = [min(cap, max(len(r[i]) for r in data)) for i in range(ncol)]
+    out: list[str] = []
+    for n, r in enumerate(data):
+        cells = [textwrap.wrap(c, widths[i] or 1) or [""] for i, c in enumerate(r)]
+        for line in range(max(len(c) for c in cells)):
+            out.append("  ".join((c[line] if line < len(c) else "").ljust(widths[i]) for i, c in enumerate(cells)).rstrip())
+        if n == 0 and headers:
+            out.append("  ".join("-" * w for w in widths))
+    return out
 
 
 def _txt_inline(runs: list[dict]) -> str:

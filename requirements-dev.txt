@@ -1,4 +1,6 @@
 -r requirements.txt
+pytest>=8
+pypdf>=4                    # reads the generated PDFs back
 # Real PostgreSQL (PGlite, compiled to WebAssembly; needs Node.js) for the deployment tests.
 # Without it those tests are skipped.
 py-pglite>=0.5

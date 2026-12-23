@@ -2,6 +2,8 @@
 FROM mcr.microsoft.com/playwright/python:v1.49.0-noble
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+# keeps the memory of a long-running server from growing: jobs run in many threads
+ENV MALLOC_ARENA_MAX=2
 WORKDIR /app
 
 COPY requirements.txt .

@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 SITE_TYPES = ["article", "blog", "news", "documentation", "ecommerce", "product",
               "research", "report", "forum", "listing", "homepage", "other"]
 
-_PRICE = re.compile(r"(?:[$€£₹¥]\s?\d[\d,]*(?:\.\d{2})?|\d[\d,]*(?:\.\d{2})?\s?(?:USD|EUR|GBP|INR))")
+_PRICE = re.compile(r"(?:[$€£₹¥]\s?\d[\d,]{0,14}(?:\.\d{2})?|\d[\d,]{0,14}(?:\.\d{2})?\s?(?:USD|EUR|GBP|INR))")
 
 
 def classify(soup: BeautifulSoup, url: str, doc: dict) -> tuple[str, dict]:
